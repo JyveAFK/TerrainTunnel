@@ -35,7 +35,7 @@ signal progress(done: int, total: int)
 ## Without threads: milliseconds of building per frame.
 @export_range(1.0, 30.0) var main_thread_budget_ms: float = 6.0
 ## The target must move this far (metres) before the wanted chunks are worked out again.
-@export var reselect_distance: float = 12.0
+@export var reselect_distance: float = 20.0
 ## Built chunks kept hidden after they stop being wanted, in case you come back.
 @export var keep_chunks: int = 300
 
@@ -374,10 +374,13 @@ func _select(pos: Vector3) -> void:
 				_visit(Vector4i(0, x, y, z), pos, field, wanted)
 	_desired = wanted
 	_queue.clear()
-	for key in _desired:
+	var urgency: Dictionary = {}
+	for key: Vector4i in _desired:
 		if not _chunks.has(key) and not _running.has(key):
 			_queue.append(key)
-	_queue.sort_custom(func(a, b): return _urgency(a, pos) > _urgency(b, pos))
+			urgency[key] = _urgency(key, pos)
+	# Least urgent first: _start_jobs pops from the back.
+	_queue.sort_custom(func(a: Vector4i, b: Vector4i) -> bool: return urgency[a] < urgency[b])
 	_batch_total = _queue.size()
 	_batch_done = 0
 	_resolve()
@@ -385,7 +388,7 @@ func _select(pos: Vector3) -> void:
 	_select_ms_max = maxf(_select_ms_max, _select_ms)
 
 
-## Pops from the back, so the most urgent sort last.
+## Higher is more urgent. The queue sorts ascending and pops from the back.
 func _urgency(key: Vector4i, pos: Vector3) -> float:
 	var box := _chunk_box(key)
 	var size := box.size.x
@@ -418,8 +421,25 @@ func _is_candidate(key: Vector4i, field: TunnelField) -> bool:
 		for o in field.openings:
 			if (o as TunnelOpening).clips_ball(c, half + 4.0):
 				return false
-	if ad < size * 0.5 or (size > 160.0 and d < 0.0):
+	if ad < size * 0.5:
 		return true
+	if size > 160.0 and d < 0.0:
+		# Big chunks in the air: the walls curve round them, so check the corners instead.
+		# Every point of the cube is within a quarter-cube's half diagonal of a corner.
+		var hit = _candidate_grads.get(key)
+		if hit == null:
+			var box := _chunk_box(key)
+			var reach := size * 0.433 * 1.3 + 4.0
+			hit = false
+			for c in 8:
+				var q := box.position + Vector3(c & 1, (c >> 1) & 1, (c >> 2) & 1) * size
+				var dc := field.distance(q)
+				_select_evals += 1
+				if dc >= 0.0 or -dc < reach:
+					hit = true
+					break
+			_candidate_grads[key] = hit
+		return hit
 	# Treat the surface as flat and see if it can reach the cube. Safe in the rock (tunnel
 	# walls curve away from there) and for small chunks; big chunks in the air are kept, as
 	# the walls curve round them.
