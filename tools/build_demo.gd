@@ -100,12 +100,12 @@ func _init() -> void:
 	quit()
 
 
-## demo/entrance_demo.tscn: a cliff with a tunnel mouth in it, leading into a network
-## kept behind the cliff (extent_radius), skylights off (the mountain would cover them).
+## demo/entrance_demo.tscn: a cliff with a tunnel mouth in it; the tunnel (small, so it
+## stays under the plateau) runs 8 km into the mountain.
 func _build_entrance_demo(env: Environment, base: TunnelSettings) -> void:
 	var settings: TunnelSettings = base.duplicate()
-	settings.extent_centre = Vector2(0.0, -6500.0)
-	settings.extent_radius = 5200.0
+	settings.size = TunnelSettings.Size.SMALL
+	settings.tunnel_length = 8000.0
 	ResourceSaver.save(settings, "res://demo/entrance_settings.tres")
 	settings = load("res://demo/entrance_settings.tres")
 	var root := Node3D.new()

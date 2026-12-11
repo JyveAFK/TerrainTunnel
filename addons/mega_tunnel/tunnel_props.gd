@@ -29,7 +29,8 @@ var _settings: TunnelSettings
 var _set: TunnelPropSet
 var _fields: TunnelFields
 var _meshes: Array = []      # per category: Array of Mesh
-var _material: Material
+var _material: Material       # buildings, rocks, lamps, bridges
+var _green_material: Material # trees, bushes, reeds
 var _tiles := {}             # Vector3i(edge id, tile, 0) -> Node3D (or null while building)
 var _running := {}           # same key -> task id
 var _results: Array = []
@@ -39,13 +40,17 @@ var _closing := false
 var _instances := 0
 
 
-func setup(world: TunnelWorld, settings: TunnelSettings, prop_set: TunnelPropSet) -> void:
+func setup(world: TunnelWorld, settings: TunnelSettings, prop_set: TunnelPropSet, structure_mat: Material = null, greenery_mat: Material = null) -> void:
 	_world = world
 	_settings = settings
 	_set = prop_set if prop_set != null else TunnelPropSet.new()
 	_fields = TunnelFields.new(settings.seed)
-	_material = ShaderMaterial.new()
-	(_material as ShaderMaterial).shader = load("res://addons/mega_tunnel/shaders/tunnel_props.gdshader")
+	var built_in: ShaderMaterial = null
+	if structure_mat == null or greenery_mat == null:
+		built_in = ShaderMaterial.new()
+		built_in.shader = load("res://addons/mega_tunnel/shaders/tunnel_props.gdshader")
+	_material = structure_mat if structure_mat != null else built_in
+	_green_material = greenery_mat if greenery_mat != null else built_in
 	_build_library()
 
 
@@ -144,8 +149,6 @@ func update(pos: Vector3) -> void:
 	var keep := {}
 	for e in _world.network.edges_near(box):
 		var edge: TunnelEdge = e
-		if edge.kind == TunnelEdge.Kind.NODE:
-			continue
 		if edge.sweeps.is_empty():
 			continue
 		var count := ceili(edge.length / TILE)
@@ -237,7 +240,8 @@ func _collect() -> void:
 			var mmi := MultiMeshInstance3D.new()
 			mmi.multimesh = mm
 			if not _set.use_mesh_materials:
-				mmi.material_override = _material
+				var green := cat == Cat.TREE or cat == Cat.CONIFER or cat == Cat.BUSH or cat == Cat.REEDS
+				mmi.material_override = _green_material if green else _material
 			mmi.visibility_range_end = RANGES[cat]
 			mmi.visibility_range_end_margin = RANGES[cat] * 0.1
 			mmi.visibility_range_fade_mode = GeometryInstance3D.VISIBILITY_RANGE_FADE_SELF
@@ -262,7 +266,8 @@ class _Placer:
 		var key := Vector2i(cat, variant)
 		if not buffers.has(key):
 			buffers[key] = PackedFloat32Array()
-		var b := Basis(Vector3.UP, yaw).scaled(scale)
+		# Scale in the prop's own axes, then turn it (a bridge's length must stay across the river).
+		var b := Basis(Vector3.UP, yaw) * Basis.from_scale(scale)
 		var o := p - origin
 		var buf: PackedFloat32Array = buffers[key]
 		buf.append_array([b.x.x, b.y.x, b.z.x, o.x, b.x.y, b.y.y, b.z.y, o.y, b.x.z, b.y.z, b.z.z, o.z, tint, tint, tint, 1.0])
