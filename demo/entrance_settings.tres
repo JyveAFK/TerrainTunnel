@@ -7,4 +7,3 @@ script = ExtResource("1_y5hnn")
 seed = 7
 extent_radius = 5200.0
 extent_centre = Vector2(0, -6500)
-shaft_spacing = 0.0

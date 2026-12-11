@@ -21,6 +21,11 @@ extends Resource
 @export var tanks: Array[Mesh] = []
 @export var stacks: Array[Mesh] = []
 
+@export_group("Roads")
+## Bridges over the river: road level at the origin, deck along +Z for 1 unit (stretched to
+## the span), about 12 m wide.
+@export var bridges: Array[Mesh] = []
+
 @export_group("Farmland")
 @export var farmhouses: Array[Mesh] = []
 @export var barns: Array[Mesh] = []

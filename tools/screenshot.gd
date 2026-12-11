@@ -4,13 +4,17 @@ extends SceneTree
 ## "--view=name:x:y:z:pitch:yaw" renders your own views (repeatable, degrees).
 ## "--scene=res://demo/entrance_demo.tscn" uses another scene (its camera's start is "start").
 ## "--biomes" adds a shot in the middle of the nearest zone of each biome, and "--junction" one
-## in the nearest junction cavern.
+## in the nearest junction cavern. "--shaft" puts a TunnelShaft in the ceiling 150 m ahead of
+## the start and adds a shot looking up at it.
 
 var shots := [
 	["start", "start", 0.0, 0.0],
 	["start_up", "start", 35.0, 0.0],
 	["start_back", "start", 0.0, 180.0],
 	["start_side", "start", -5.0, 70.0],
+	# Raised over the river, to see the terraces climbing both walls.
+	["start_high", "start", -12.0, 0.0, Vector3(-30.0, 70.0, 0.0)],
+	["start_high_side", "start", -18.0, 55.0, Vector3(-30.0, 70.0, 0.0)],
 ]
 
 
@@ -40,6 +44,8 @@ func _run() -> void:
 	var world: TunnelWorld = scene.get_node("TunnelWorld")
 	if OS.get_cmdline_user_args().has("--lods"):
 		world.debug_lods = true
+	if OS.get_cmdline_user_args().has("--noprops"):
+		world.props = false
 	if OS.get_cmdline_user_args().has("--nofog"):
 		var env: Environment = (scene.get_node("WorldEnvironment") as WorldEnvironment).environment.duplicate()
 		env.fog_enabled = false
@@ -75,13 +81,35 @@ func _run() -> void:
 			var p := c + Vector3(best.radius[0] * 0.55, -best.floor_drop[0] + 45.0, best.radius[0] * 0.3)
 			var yaw := atan2(-(c.x - p.x), -(c.z - p.z))
 			list.append(["junction", world.to_global(p), -8.0, rad_to_deg(yaw)])
+	if OS.get_cmdline_user_args().has("--shaft"):
+		list = list.duplicate()
+		var ahead: Vector3 = world.to_local(start.origin - start.basis.z * 150.0)
+		var ceil_y := world.get_ceiling_height(ahead)
+		if is_nan(ceil_y):
+			print("[screenshot] no ceiling 150 m ahead of the start: no shaft")
+		else:
+			var shaft := TunnelShaft.new()
+			shaft.name = "TestShaft"
+			shaft.world = world
+			shaft.position = Vector3(ahead.x, ceil_y + 80.0, ahead.z)
+			world.add_child(shaft)
+			await process_frame
+			print("[screenshot] shaft at %s, ceiling %.1f m (world y)" % [shaft.global_position, shaft.ceiling])
+			var eye: Vector3 = start.origin + start.basis.z * 40.0
+			var to: Vector3 = Vector3(shaft.global_position.x, shaft.ceiling, shaft.global_position.z) - eye
+			var pitch := rad_to_deg(atan2(to.y, Vector2(to.x, to.z).length()))
+			var yaw := rad_to_deg(atan2(-to.x, -to.z))
+			list.append(["shaft", eye, pitch, yaw])
 	for s in list:
 		if not only.is_empty() and not only.has(s[0]):
 			continue
 		var base: Transform3D = start
 		if s[1] is Vector3:
 			base = Transform3D(Basis(), s[1])
-		cam.global_transform = Transform3D(Basis.from_euler(Vector3(deg_to_rad(s[2]), base.basis.get_euler().y + deg_to_rad(s[3]), 0.0)), base.origin)
+		var origin: Vector3 = base.origin
+		if s.size() > 4:
+			origin += base.basis * (s[4] as Vector3)
+		cam.global_transform = Transform3D(Basis.from_euler(Vector3(deg_to_rad(s[2]), base.basis.get_euler().y + deg_to_rad(s[3]), 0.0)), origin)
 		world.target = cam
 		await process_frame
 		var waited := 0

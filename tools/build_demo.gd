@@ -106,7 +106,6 @@ func _build_entrance_demo(env: Environment, base: TunnelSettings) -> void:
 	var settings: TunnelSettings = base.duplicate()
 	settings.extent_centre = Vector2(0.0, -6500.0)
 	settings.extent_radius = 5200.0
-	settings.shaft_spacing = 0.0
 	ResourceSaver.save(settings, "res://demo/entrance_settings.tres")
 	settings = load("res://demo/entrance_settings.tres")
 	var root := Node3D.new()

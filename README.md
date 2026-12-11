@@ -1,8 +1,9 @@
 # TerrainTunnel
 
 Huge procedural cave tunnels for Godot 4.8, in GDScript and shaders: a giant cylindrical rock
-tunnel with layered red and grey strata, a flat valley floor with a river down the middle,
-towns, industry, parks, farmland and pools along it, and skylight shafts through the ceiling.
+tunnel with layered red and grey strata, a river down the middle and terraces climbing the
+walls on both sides, with roads, bridges, towns, industry, parks, farmland and pools along it,
+and optional hand-placed skylight shafts through the ceiling.
 The network weaves on for ever, forks, loops back on itself and sends narrower side tunnels
 off to dead ends. Everything comes from a seed, so the same seed always gives the same tunnels.
 
@@ -19,14 +20,17 @@ set-up for you to tune).
 | Node / resource | What it does |
 | --- | --- |
 | `TunnelWorld` (node) | Streams the rock in chunks around a target (the camera by default), on worker threads, plus the river and the props. |
-| `TunnelSettings` (resource) | The recipe: seed, network layout, tunnel size and shape, river, rock, skylights, biomes. |
+| `TunnelSettings` (resource) | The recipe: seed, network layout, tunnel size and shape, terraces, sections, river, rock, biomes. |
 | `TunnelEntrance` (node) | A way in from an existing scene: a tunnel from a mouth on a mountain or cliff into the network, with a rock collar that folds into the host's surface. |
 | `TunnelIslandEntrance` (node) | A `TunnelEntrance` that places itself on a FloatingIsland's underside and keeps the network inside the island. |
+| `TunnelShaft` (node) | A hand-placed skylight: one node makes the hole in the tunnel ceiling, the cutout in the ground above and the lined shaft between. |
 | `TunnelPropSet` (resource) | Your own meshes for the buildings, trees and rocks (empty = the built-in placeholders). |
 
 Lower level, for your own code: `TunnelNetwork` (the graph), `TunnelEdge` (one tunnel: its
-`Curve3D`, centreline, radius, floor, river and biome zones), `TunnelField` (the signed
-distance field), `TunnelMesher` (field to mesh), `TunnelWater`, `TunnelProps`.
+`Curve3D`, centreline, radius, floor, river, biome zones and terraced stretches),
+`TunnelProfile` (one cross-section), `TunnelSectionMesher` and `TunnelSections` (the terraced
+tunnel body), `TunnelField` (the signed distance field for junctions), `TunnelMesher` (field to
+mesh), `TunnelWater`, `TunnelProps`.
 
 ## The network (`TunnelNetwork`)
 
@@ -50,31 +54,61 @@ distance field), `TunnelMesher` (field to mesh), `TunnelWater`, `TunnelProps`.
 - `TunnelEdge.curve` is the `Curve3D` of each tunnel, handy for paths, rails or AI.
   `TunnelWorld.network.all_edges()` lists the tunnels currently made.
 
-## The shape (`TunnelField`)
+## The shape: terraced sections plus SDF joins
 
-The rock is a signed distance field (negative in the caves). Each tunnel is measured from its
-centreline: a circle with a flat floor cut across it (`floor_level`, rounded into the wall by
-`floor_corner`) and a river channel down the middle (`channel_half_width`, `channel_depth`). The
-walls and ceiling get big lumps (`wall_noise_amount`, `wall_noise_scale`) and horizontal strata
-ledges (`ledge_depth`, `ledge_spacing`); the floor stays nearly flat (`floor_noise_amount`) so
-buildings sit level. Tunnels, caverns and shafts are melted together with a smooth minimum
-(`junction_blend`), so forks, joins and junctions blend instead of meeting in hard edges. The
-blend is reduced near the floor so floors don't sag where tunnels meet.
+Most of each tunnel is a **terraced section**: a heightfield laid in the tunnel's own space
+(metres along by metres across) instead of a 3D field, so it is cheap and every terrace is
+truly level.
 
-**Skylights**: shafts up through the ceiling every `shaft_spacing` metres or so (`shaft_chance`,
-`shaft_radius_min`/`max`), open to the sky `roof_thickness` metres above the tunnel's top, and one
-over most caverns. The rock casts shadows from both sides, so with the sun's shadows on, light
-only gets in through the shafts (with volumetric fog that gives beams).
+- The cross-section (`TunnelProfile`) is the river channel at the bottom, then on each side
+  `terrace_count_min` to `terrace_count_max` flat shelves climbing the wall. Each step rises
+  `terrace_rise` x the radius over all the shelves, with risers `riser_width` metres wide.
+  Widths and heights vary per side and along the tunnel (`terrace_variation`).
+- Some shelves get a road (`road_width`, painted by the rock shader with a kerb and dashes);
+  every so often (`ramp_share`) a riser becomes a ramp (`ramp_width`) so the roads link up.
+- The roof is an arch from the top shelf's foot over the top, with the wall lumps
+  (`wall_noise_amount`) tapered to nothing at the feet so it always meets the terraces.
+- Near the end of a terraced stretch the terraces ease flat over `terrace_taper` metres.
+- A terraced stretch stops short of junction caverns, side-tunnel branches, entrance mouths
+  and dead ends (`cut_margin`). There the old **signed distance field** takes over (circle plus
+  flat floor, smooth-min blending of tunnels, caverns and mouths), only inside those patches.
+  The SDF patch overlaps the section by about a metre, and a **rib** (a structural arch and
+  floor plate, `rib_material` on the TunnelWorld) is laid over the seam to hide it.
+- Bridges cross the river every `bridge_spacing` metres or so in town and industrial zones.
 
-## Chunks and streaming (`TunnelWorld`)
+### Skylights (`TunnelShaft`)
 
-Modelled on NoiseTerrain's cell streaming, in 3D:
+There are no random skylights. To add one, put a `TunnelShaft` where it should open at the top
+(for example on a floating island's ground above the tunnel), set its `world`, `radius` and
+`collar_width`, and call `refresh()` after moving it. That one node:
+
+- cuts a round hole in the roof of the terraced section under it;
+- lines the shaft with rock, with a structural collar round the top and the bottom;
+- cuts the opening out of the host's ground: give the host's materials the cutout include
+  (as for entrances, see below) and list them in the shaft's `host_materials`.
+
+`TunnelWorld.add_shaft()`, `remove_shaft()` and `get_ceiling_height(p)` are there for your own code.
+
+## Streaming (`TunnelWorld`)
+
+**Sections** (`TunnelSections`): each terraced stretch is cut into `section_length` (64 m)
+pieces. A piece's level of detail goes by its distance from the camera: step `section_step`
+(2 m) out to `section_lod_near` (110 m), doubling at each further doubling of distance, up to
+`section_lod_max`. Pieces are built on worker threads, missing pieces first, then by distance
+and by how near they are to the view direction; the order is sorted again when you move
+`reselect_distance` or turn more than 15 degrees. In the sandbox a piece takes about 20 ms at
+full detail and 1 to 3 ms when coarser, against 15 to 130 ms for an SDF chunk. Collision is added at the finest level when `collision`
+is on.
+
+**SDF chunks** (only round junctions, branches and mouths), modelled on NoiseTerrain's cell
+streaming, in 3D:
 
 - Chunks are cubes: level 0 is `root_size` (1024 m) and each level halves it, down to `max_lod`
   (5, so 32 m). Every chunk has the same grid (`chunk_resolution`, 16 cells a side), so the
   finest cell is 2 m. A chunk splits into eight when the target is nearer than its size times
   `lod_distance`, out to `view_distance`.
-- Only chunks the cave surface passes through are made (tested at the chunk's centre, cached).
+- Only chunks the cave surface passes through, and not wholly inside a terraced stretch, are
+  made (tested at the chunk's centre, cached).
 - Chunks are built on worker threads (`max_jobs`, 0 = CPU threads - 2, 1 to 6) and added a few a
   frame (`chunks_per_frame`). Holes go first, then chunks that can replace the one on screen
   straight away, by distance with the view direction counted in. A coarse chunk refines one
@@ -104,16 +138,19 @@ tunnels start bare.
 
 | Biome | Ground (rock shader) | Props |
 | --- | --- | --- |
-| Residential | paving, a street along each bank, cross streets every 120 m | Downhill Surf's placeholder buildings: cottages (villages), houses (towns), tall blocks (cities), in rows facing the river; windows glow |
+| Residential | paving, roads along terraces, ramps between | Downhill Surf's placeholder buildings: tall blocks low down, houses above, cottages at the top, facing the river; windows glow; lamps along roads |
 | Industrial | concrete slabs | warehouses with saw-tooth roofs, tank farms, chimney stacks |
-| Park | grass | clumps of trees, bushes, lamps along the banks |
+| Park | grass | clumps of trees, bushes, lamps |
 | Farmland | SolarPunkGlider's field patchwork (crops, hedges, tree-lined edges, woods), laid out along the tunnel | hedgerow trees and woods where the fields say so, farmsteads (SolarPunkGlider's farmhouse, barn, silo, shed) |
 | Pools | wet mud and stone; the river widens into pools (`pool_widening`) | reeds round the water, rocks, a few trees |
 | Bare rock | rubble | boulders, stalagmite spires |
 
-Props are placed in 200 m tiles along each tunnel within `prop_distance`, on worker threads, as
-one `MultiMeshInstance3D` per mesh per tile with visibility ranges. Every prop is set on the
-real floor and skipped where there is no flat floor or not enough headroom. The tunnel's
+Props are placed in 200 m tiles along the terraced stretches within `prop_distance`, on worker
+threads, as one `MultiMeshInstance3D` per mesh per tile with visibility ranges. Props go on
+the terraces: in towns, tall blocks on the low shelves by the river, houses higher up and
+cottages on the top shelves, with lamps along the roads; industry and parks spread over the
+shelves the same way. Every prop is checked against the cross-section: it must fit on one
+shelf, keep off the road, and have headroom under the roof. The tunnel's
 twists hide most of the rest. Use `prop_set` (a `TunnelPropSet`) for your own meshes.
 
 **River**: the water is NoiseTerrain's water shader, on a ribbon down each tunnel's channel (in
@@ -126,7 +163,8 @@ dark), warped (`strata_warp`) and dipping (`strata_tilt`), with thin sub-layers,
 the base of each layer, soot on the ceiling, triplanar grain and bumps (no UV seams). The floor
 takes the biome's ground. All colours are uniforms; set `rock_material` on the TunnelWorld to use
 your own (vertex data: COLOR = residential, industrial, park, farmland weights; UV = metres along
-the tunnel, metres across; UV2 = pools weight, metres above the floor).
+the tunnel, metres across; UV2 = pools weight, metres above the floor; on terraced sections
+CUSTOM0 = metres from the shelf front, road, ramp, 1).
 
 ## Entrances (`TunnelEntrance`)
 
@@ -157,7 +195,7 @@ from the FloatingIslands addon (https://github.com/JyveAFK/FloatingIslands):
    the underside is thin at the rim and thick further in) and `mouth_radius`.
 3. With `set_up_network` on, it also sets the world's settings to keep the network inside the
    island's belly: nodes within half the island's radius, about 40% of the way down, tunnels
-   sized to fit, no skylights.
+   sized to fit.
 4. Cut the mouth out of the island's rock. In FloatingIslands' `shaders/island_rock.gdshader`
    add, at the top:
 
@@ -184,7 +222,7 @@ godot --headless --path . --import
 godot --headless --path . -s tools/check_scripts.gd     # every script compiles
 godot --headless --path . -s tools/bench_field.gd       # field speed and one chunk build
 godot --headless --path . -s tools/stream_test.gd -- --speed=60 --seconds=20   # first load, then a flight
-godot --path . -s tools/screenshot.gd                   # test shots to user://shots
+godot --path . -s tools/screenshot.gd                   # test shots to user://shots (--noprops, --only=name,...)
 godot --headless --path . -s tools/build_demo.gd        # rebuild the demo scenes
 ```
 

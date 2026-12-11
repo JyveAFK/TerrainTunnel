@@ -20,8 +20,14 @@ The owner's decisions (December 2026):
    in the sides of the owner's FloatingIslands.
 2. Chunk streaming like NoiseTerrain's (background-threaded builds, far chunks freed), adapted
    for the tunnel and an SDF.
-3. SDF geometry so forks, joins and junctions blend smoothly; the lower part of the cross-section
-   flattened for the river channel and buildings.
+3. Geometry (revised 11 December 2026, for speed and the terraced look): the tunnel body is a
+   heightfield in tunnel-local space (along x across) with terraces climbing both walls, the
+   river as the lowest band, roads on terraces, ramps, bridges, and a roof arch that meets the
+   terraces. The SDF is kept only at forks, joins, side-tunnel branches and entrances, with
+   structural ribs (rock or sci-fi) over the seams. Tunnels never pass over each other; they
+   sit inside FloatingIslands, whose own heightmap terrain is separate geometry (no clash).
+   No random skylights: optional hand-placed `TunnelShaft`s, one record driving the roof hole,
+   the island cutout and a collar.
 4. Biomes zoned along spline distance with blended transitions; MultiMeshInstance3D props; the
    tunnel's twisting does the occlusion. Town buildings from Downhill Surf's placeholders, fields
    from SolarPunkGlider, water from NoiseTerrain.
@@ -35,9 +41,13 @@ The owner's decisions (December 2026):
 | File | Role |
 | --- | --- |
 | `addons/mega_tunnel/tunnel_settings.gd` | `TunnelSettings`: every number, hashing, the rock noises (thread-safe after `prepare()`). |
-| `addons/mega_tunnel/tunnel_network.gd` | `TunnelNetwork`: regions, nodes, links, weaving edges (Curve3D), side tunnels, shafts, biome zones, entrances. Main thread. |
+| `addons/mega_tunnel/tunnel_network.gd` | `TunnelNetwork`: regions, nodes, links, weaving edges (Curve3D), side tunnels, terraced stretches (sweeps), biome zones, entrances. Main thread. |
 | `addons/mega_tunnel/tunnel_edge.gd` | `TunnelEdge`: one tunnel's baked data; immutable after `finish()`. |
-| `addons/mega_tunnel/tunnel_field.gd` | `TunnelField`: the SDF for a set of edges; one per job. |
+| `addons/mega_tunnel/tunnel_profile.gd` | `TunnelProfile`: the terraced cross-section at one point of an edge (shelves, risers, ramps, roads, roof arch) and queries on it. |
+| `addons/mega_tunnel/tunnel_section_mesher.gd` | `TunnelSectionMesher`: one section piece (strips per shelf/riser/channel/roof, shaft holes) plus ribs. |
+| `addons/mega_tunnel/tunnel_sections.gd` | `TunnelSections`: section selection, LOD, threaded builds, collision. |
+| `addons/mega_tunnel/tunnel_shaft.gd` | `TunnelShaft`: hand-placed skylight node. |
+| `addons/mega_tunnel/tunnel_field.gd` | `TunnelField`: the SDF for a set of edges, restricted to the patches outside terraced stretches; one per job. |
 | `addons/mega_tunnel/tunnel_mesher.gd` | `TunnelMesher`: surface nets for one chunk. |
 | `addons/mega_tunnel/tunnel_world.gd` | `TunnelWorld`: chunk selection, threaded builds, show/hide rules, river and props hooks, entrances, helpers. |
 | `addons/mega_tunnel/tunnel_water.gd` | `TunnelWater`: river ribbons and cavern pools. |
@@ -75,9 +85,26 @@ rounded; an open entrance mouth carries on straight for 2.5 radii), `dy` = heigh
 centreline. `circle = |(h, dy)| - r - wall displacement` (displacement faded in from 4 to 30 m
 above the floor), `floor = -fd - channel(h) - dy`, interior = smooth max of the two (rounded
 corner). Edges combine by smooth min with `junction_blend`, scaled down to 12% near the floor
-(else floors sag where tunnels meet). Shafts: vertical cylinders from the centreline up, capped
-40 m above their open top. Entrance collars: a bounded puck of "air" in front of the host surface.
-`clipped()` drops quads above shaft tops and outside entrance collars.
+(else floors sag where tunnels meet). Entrance collars: a bounded puck of "air" in front of the
+host surface. `sweep_margin(p)` is how far p is outside every terraced stretch's band (radius
+x 1.2 + displacement + 10 m, with 1 m overlap); `chunk_covered()` says a chunk is wholly inside
+a stretch, so it isn't made. `clipped()` drops quads outside entrance collars.
+
+**Terraced stretches (sweeps).** `TunnelEdge.sweeps` holds the s-intervals that are terraced.
+`_clear_at_node()` moves the start/end off a junction until the centreline is clear of every
+other link meeting there (projection distance > both radii + 2 x displacement + 10 m) and past
+the cavern (+ `cut_margin`). Side tunnels leave a gap in the parent's sweep and start their own
+once clear of the parent's band. Entrance tunnels start past the mouth collar and end short of
+a dead end. `TunnelEdge.project(p)` gives (s, distance); `point_rights` are smoothed frames.
+
+**Profile and sections.** `TunnelProfile.make(edge, settings, at)` is deterministic from the
+edge id and `at` (value noise per side and along), so neighbouring pieces agree at their
+shared ring. The mesher samples rings every step (2 m x 2^lod) along a 64 m piece; each strip
+(channel, each shelf, each riser, roof) has its own vertices so creases stay sharp, and its
+triangles are flipped to face the tunnel's centre. Skirt rings at both ends of a piece dip
+outwards to hide cracks between LODs. Roof quads within a shaft's radius are dropped.
+`TunnelSections` keys pieces by (edge id, index, stretch), picks LOD by box distance with 12%
+hysteresis, shares the job limit with the SDF chunks, and re-sorts when the view turns > 15°.
 
 **Mesher.** Grid of (n + 3)^3 samples (one cell past the chunk on each side). Coarse pass on
 block corners (4 cells); a block whose corners are all one sign and far enough (more than half a
@@ -92,11 +119,12 @@ small chunks or chunks in the rock, a flat-surface test with the gradient (the c
 the gradient). `_resolve()`: an old chunk hides only when every wanted chunk overlapping it is
 built, a wanted chunk shows once no old chunk overlaps it. `_trim()` keeps `keep_chunks` spares.
 
-**Props.** 200 m tiles along each edge within `prop_distance`; a job per tile (2 at once) with a
-coherent field; every placement finds the floor by stepping down the field, checks it is within
-tolerance of the nominal floor and has headroom. One MultiMesh per (category, variant) per tile,
-colours = tint. Residential rows along both banks facing the river, cross streets kept clear (the
-same 120 m rhythm the shader paints).
+**Props.** 200 m tiles along each terraced stretch within `prop_distance`; a job per tile (2 at
+once). Placement uses the profile (cached per metre along): `ground(along, across, half,
+headroom, on_road)` returns the shelf height if the footprint fits on one shelf, off the road,
+under the roof. One MultiMesh per (category, variant) per tile, colours = tint. Residential:
+per terrace, blocks low, houses higher, cottages at the top, lamps along roads; industrial per
+terrace; bridges across the river.
 
 ## What has been checked
 
@@ -137,4 +165,4 @@ FloatingIslands cutout edit in that repo (not made: README explains the three li
 2. Floating origin (like NoiseTerrain's).
 3. Smarter visibility: skip chunks of tunnels you can't see (graph distance from the camera's tunnel).
 4. Your own building/tree meshes via `TunnelPropSet`; lamps that light the streets.
-5. Waterfalls where the river drops between tunnels; bridges across the river in towns.
+5. Waterfalls where the river drops between tunnels.

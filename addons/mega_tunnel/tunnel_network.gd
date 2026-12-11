@@ -13,6 +13,9 @@ var settings: TunnelSettings
 var _regions := {}
 var _entrance_edges: Array = []
 var _openings: Array = []
+## Links made so far, by Vector4i(a.x, a.y, b.x, b.y): every region needs the links round
+## its nodes (owned by neighbours too) to know where its terraced sections must stop.
+var _links := {}
 ## Bumped whenever the set of edges changes in a way that alters existing geometry
 ## (entrances added or removed), so cached results can be dropped.
 var revision := 0
@@ -27,6 +30,7 @@ func _init(p_settings: TunnelSettings) -> void:
 
 func clear() -> void:
 	_regions.clear()
+	_links.clear()
 	revision += 1
 
 
@@ -160,6 +164,10 @@ func ensure(centre: Vector3, radius: float) -> bool:
 		if k.x < lo.x - 2 or k.x > hi.x + 2 or k.y < lo.y - 2 or k.y > hi.y + 2:
 			_regions.erase(k)
 			changed = true
+	for key in _links.keys():
+		var k: Vector4i = key
+		if k.x < lo.x - 4 or k.x > hi.x + 4 or k.y < lo.y - 4 or k.y > hi.y + 4:
+			_links.erase(k)
 	return changed
 
 
@@ -177,8 +185,8 @@ func edges_near(box: AABB) -> Array:
 	var hi := Vector2i(floori((box.end.x + reach) / rs), floori((box.end.z + reach) / rs))
 	for j in range(lo.y, hi.y + 1):
 		for i in range(lo.x, hi.x + 1):
-			var list = _regions.get(Vector2i(i, j))
-			if list == null:
+			var list: Array = _regions.get(Vector2i(i, j), [])
+			if list.is_empty():
 				continue
 			for e in list:
 				if (e as TunnelEdge).aabb.intersects(box):
@@ -229,17 +237,77 @@ func _make_region(i: int, j: int) -> Array:
 	var diag := _diagonal(i, j)
 	if diag == 1:
 		links.append(Vector2i(i + 1, j + 1))
+	var owned: Array = []
 	for other in links:
-		var o: Vector2i = other
-		var e := _make_link(Vector2i(i, j), o, 0)
-		out.append(e)
-		out.append_array(_make_side_tunnels(e))
+		owned.append(_link(Vector2i(i, j), other as Vector2i, 0))
 	if diag == 2:
 		# (i+1, j) to (i, j+1): owned here as well, so it is made exactly once.
-		var e := _make_link(Vector2i(i + 1, j), Vector2i(i, j + 1), 1)
+		owned.append(_link(Vector2i(i + 1, j), Vector2i(i, j + 1), 1))
+	for le in owned:
+		var e: TunnelEdge = le
 		out.append(e)
-		out.append_array(_make_side_tunnels(e))
+		var gaps := PackedVector2Array()
+		var sides := _make_side_tunnels(e, gaps)
+		out.append_array(sides)
+		var from := _clear_at_node(e, e.start_node, true, [])
+		var to := e.length - _clear_at_node(e, e.end_node, false, [])
+		e.set_sweeps(from, to, gaps, settings.section_length)
 	return out
+
+
+## The link from a to b, made once and kept (see _links).
+func _link(a: Vector2i, b: Vector2i, salt: int) -> TunnelEdge:
+	var key := Vector4i(a.x, a.y, b.x, b.y)
+	if not _links.has(key):
+		_links[key] = _make_link(a, b, salt)
+	return _links[key]
+
+
+## Every link meeting node (i, j).
+func _incident(i: int, j: int) -> Array:
+	var out: Array = []
+	if link(i, j, _E): out.append(_link(Vector2i(i, j), Vector2i(i + 1, j), 0))
+	if link(i, j, _S): out.append(_link(Vector2i(i, j), Vector2i(i, j + 1), 0))
+	if link(i - 1, j, _E): out.append(_link(Vector2i(i - 1, j), Vector2i(i, j), 0))
+	if link(i, j - 1, _S): out.append(_link(Vector2i(i, j - 1), Vector2i(i, j), 0))
+	if _diagonal(i, j) == 1: out.append(_link(Vector2i(i, j), Vector2i(i + 1, j + 1), 0))
+	if _diagonal(i - 1, j - 1) == 1: out.append(_link(Vector2i(i - 1, j - 1), Vector2i(i, j), 0))
+	if _diagonal(i - 1, j) == 2: out.append(_link(Vector2i(i, j), Vector2i(i - 1, j + 1), 1))
+	if _diagonal(i, j - 1) == 2: out.append(_link(Vector2i(i + 1, j - 1), Vector2i(i, j), 1))
+	return out
+
+
+## How far from its end at `node` (start or end) a tunnel's terraced sections can begin: past
+## the junction cavern, and far enough that it no longer runs into any other tunnel meeting
+## there (their walls must be apart, or the section's wall would cut across the other's
+## opening). `extra` holds more tunnels to keep clear of (entrances).
+func _clear_at_node(e: TunnelEdge, node: Vector2i, from_start: bool, extra: Array) -> float:
+	var deg := degree(node.x, node.y)
+	var scale := settings.chamber_scale if deg != 2 else lerpf(1.0, settings.chamber_scale, 0.5)
+	var disp := settings.max_displacement()
+	var least := node_radius(node.x, node.y) * scale + disp + settings.cut_margin
+	var others: Array = []
+	for o in _incident(node.x, node.y) + extra:
+		if o != e:
+			others.append(o)
+	var n := e.points.size()
+	for step in n:
+		var k := step if from_start else n - 1 - step
+		var along := e.s[k] if from_start else e.length - e.s[k]
+		if along < least:
+			continue
+		var p := e.points[k]
+		var ok := true
+		for o in others:
+			var oe: TunnelEdge = o
+			var pr := oe.project(p)
+			var need := e.radius[k] + oe.value_at(oe.radius, pr.x) + disp * 2.0 + 10.0
+			if pr.y < need:
+				ok = false
+				break
+		if ok:
+			return along
+	return e.length
 
 
 func _edge_id(a: Vector2i, b: Vector2i, salt: int) -> int:
@@ -257,24 +325,9 @@ func _make_node(i: int, j: int, at: Vector3, r: float, deg: int) -> TunnelEdge:
 	e.radius = PackedFloat32Array([r * scale])
 	e.floor_drop = PackedFloat32Array([r * settings.floor_level])
 	e.channel = PackedFloat32Array([settings.channel_half_width * 2.2])
-	# A skylight in the middle of most caverns.
-	if settings.shaft_spacing > 0.0 and settings.h01(i, j, 51) < settings.shaft_chance:
-		var sr := lerpf(settings.shaft_radius_min, settings.shaft_radius_max, settings.h01(i, j, 52)) * 1.3
-		e.shafts.append(Vector4(at.x, at.z, sr, at.y))
-		e.shaft_tops.append(at.y + r * scale + settings.roof_thickness)
 	_set_zones(e, settings.h01(i, j, 53), false)
 	e.finish(settings)
 	return e
-
-
-## Smooth 1D value noise in -1..1 from hashes, `x` in knots.
-func _vnoise(x: float, salt: int, id: int) -> float:
-	var i := floori(x)
-	var f := x - float(i)
-	f = f * f * (3.0 - 2.0 * f)
-	var a := settings.h01(i, id & 0xFFFF, salt) * 2.0 - 1.0
-	var b := settings.h01(i + 1, id & 0xFFFF, salt) * 2.0 - 1.0
-	return lerpf(a, b, f)
 
 
 ## A tunnel between two nodes.
@@ -288,8 +341,8 @@ func _make_link(na: Vector2i, nb: Vector2i, salt: int) -> TunnelEdge:
 	e.start_node = na
 	e.end_node = nb
 	_set_zones(e, settings.h01(id & 0xFFFF, 7, 60), false)
-	_set_shafts(e)
 	e.finish(settings)
+	e.terraces = _terrace_counts(id)
 	return e
 
 
@@ -362,7 +415,7 @@ func _weave(a: Vector3, b: Vector3, ra: float, rb: float, id: int, kind: int, am
 		var env := smoothstep(0.0, 450.0, at) * smoothstep(0.0, 450.0, total - at)
 		if dead_end:
 			env = smoothstep(0.0, 300.0, at)
-		var swell := _vnoise(at / 520.0, 62, id) * settings.radius_variation * env
+		var swell := settings.vnoise(at / 520.0, 62, id) * settings.radius_variation * env
 		e.radius[k] = base * (1.0 + swell)
 		e.floor_drop[k] = base * settings.floor_level
 		e.channel[k] = settings.channel_half_width
@@ -385,7 +438,9 @@ func _tightest_bend(pts: PackedVector3Array) -> float:
 	return best
 
 
-func _make_side_tunnels(parent: TunnelEdge) -> Array:
+## Side tunnels off `parent`. Adds to `gaps` the stretch of the parent each one's mouth
+## needs (drawn from the cave field, not as sections).
+func _make_side_tunnels(parent: TunnelEdge, gaps: PackedVector2Array) -> Array:
 	var out: Array = []
 	var id := parent.id
 	for k in settings.side_tunnels_max:
@@ -411,40 +466,32 @@ func _make_side_tunnels(parent: TunnelEdge) -> Array:
 		var sid := settings.hash3(id & 0xFFFFFF, k, 77)
 		var e := _weave(start, end, r, r, sid, TunnelEdge.Kind.SIDE, settings.meander * 0.8, false, true)
 		_set_zones(e, settings.h01(sid & 0xFFFF, 1, 78), true)
-		_set_shafts(e)
 		e.finish(settings)
+		e.terraces = _terrace_counts(sid)
+		# Its sections start once it is clear of the parent; the parent's stop round the
+		# stretch it leaves from.
+		var disp := settings.max_displacement()
+		var from := e.length
+		var lo := INF
+		var hi := -INF
+		for q in e.points.size():
+			var pr := parent.project(e.points[q])
+			lo = minf(lo, pr.x)
+			hi = maxf(hi, pr.x)
+			if pr.y > parent.value_at(parent.radius, pr.x) * 1.15 + disp + e.radius[q] * 1.2 + settings.cut_margin:
+				from = e.s[q]
+				break
+		var pad := r * 1.3 + settings.cut_margin
+		gaps.append(Vector2(lo - pad, hi + pad))
+		e.set_sweeps(from, e.length - r * 0.8 - settings.cut_margin, PackedVector2Array(), settings.section_length)
 		out.append(e)
 	return out
 
 
-func _set_shafts(e: TunnelEdge) -> void:
-	if settings.shaft_spacing <= 0.0 or e.points.size() < 2:
-		return
-	var total := 0.0
-	var along := PackedFloat32Array()
-	along.resize(e.points.size())
-	for k in e.points.size():
-		if k > 0:
-			total += e.points[k].distance_to(e.points[k - 1])
-		along[k] = total
-	var at := settings.shaft_spacing * (0.3 + settings.h01(e.id & 0xFFFF, 0, 80))
-	var n := 0
-	while at < total - 200.0:
-		if at > 250.0 and settings.h01(e.id & 0xFFFF, n, 81) < settings.shaft_chance:
-			var k := along.bsearch(at)
-			k = clampi(k, 1, e.points.size() - 1)
-			var c := e.points[k]
-			var d := e.points[k] - e.points[k - 1]
-			var right := Vector3(d.x, 0.0, d.z).normalized().cross(Vector3.UP)
-			var r := e.radius[k]
-			var off := (settings.h01(e.id & 0xFFFF, n, 82) - 0.5) * 0.9 * r
-			var p := c + right * off
-			var sr := lerpf(settings.shaft_radius_min, settings.shaft_radius_max, settings.h01(e.id & 0xFFFF, n, 83))
-			sr = minf(sr, r * 0.35)
-			e.shafts.append(Vector4(p.x, p.z, sr, c.y))
-			e.shaft_tops.append(c.y + r + settings.roof_thickness)
-		at += settings.shaft_spacing * (0.6 + 0.8 * settings.h01(e.id & 0xFFFF, n, 84))
-		n += 1
+func _terrace_counts(id: int) -> Vector2i:
+	var lo := settings.terrace_count_min
+	var hi := maxi(settings.terrace_count_max, lo)
+	return Vector2i(lo + settings.hash3(id & 0xFFFFFF, 1, 90) % (hi - lo + 1), lo + settings.hash3(id & 0xFFFFFF, 2, 90) % (hi - lo + 1))
 
 
 ## Biome zones along a tunnel. Side tunnels lean towards rock, pools and farmland.
@@ -549,8 +596,16 @@ func add_entrance(xf: Transform3D, mouth_radius: float, length: float, connect_d
 	e.zone_urban.insert(0, 0.0)
 	for k in range(1, e.zone_start.size()):
 		e.zone_start[k] += mouth_radius * 4.0
-	_set_shafts(e)
 	e.finish(settings)
+	e.terraces = _terrace_counts(id)
+	var disp := settings.max_displacement()
+	var from := e.length
+	for q in e.points.size():
+		if e.points[q].distance_to(mouth) > mouth_radius * 1.9 * 1.3 + disp + settings.cut_margin:
+			from = e.s[q]
+			break
+	var to := e.length - r_end * 0.8 - settings.cut_margin if dead else e.length - _clear_at_node(e, best, false, [])
+	e.set_sweeps(from, to, PackedVector2Array(), settings.section_length)
 	var op := TunnelOpening.new()
 	op.setup(xf, mouth_radius)
 	_entrance_edges.append(e)

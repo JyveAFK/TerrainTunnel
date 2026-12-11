@@ -96,7 +96,5 @@ func configure_network(s: TunnelSettings) -> void:
 	s.height_range = minf(s.height_range, depth * 0.05)
 	s.side_length_max = minf(s.side_length_max, radius * 0.2)
 	s.side_length_min = minf(s.side_length_min, s.side_length_max * 0.5)
-	# The island's rock is far thicker than any shaft could reach: no skylights.
-	s.shaft_spacing = 0.0
 	if world != null and world.is_node_ready():
 		world.regenerate()

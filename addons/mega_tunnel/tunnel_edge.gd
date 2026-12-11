@@ -1,7 +1,7 @@
 class_name TunnelEdge
 extends RefCounted
 ## One tunnel of the network: a centreline (baked from a Curve3D) with a radius, floor depth
-## and river width at every point, its skylight shafts and its biome zones. A junction
+## and river width at every point, and its biome zones. A junction
 ## cavern is an edge with a single point.
 ##
 ## Never changed after finish(), so worker threads can read it freely.
@@ -23,14 +23,19 @@ var channel := PackedFloat32Array()
 var dirs := PackedVector3Array()
 var rights := PackedVector3Array()
 var seg_len := PackedFloat32Array()
+## Right vector at each point (the average of the segments either side), for smooth sections.
+var point_rights := PackedVector3Array()
+## Stretches drawn as terraced sections (x = start, y = end, distance along). The rest of
+## the tunnel (junction caverns, forks, entrance mouths, dead ends) is drawn from the cave
+## field (TunnelField), which stops where these start.
+var sweeps := PackedVector2Array()
+## Terraces on the left (x) and right (y) of the river.
+var terraces := Vector2i(4, 4)
 var length: float = 0.0
 var max_radius: float = 0.0
 ## True when the first point is an open mouth (an entrance), not a rounded end.
 var open_start := false
 var aabb := AABB()
-## Skylight shafts: x, z, radius, bottom y. Tops in shaft_tops.
-var shafts := PackedVector4Array()
-var shaft_tops := PackedFloat32Array()
 ## Biome zones: start distance, biome, urban level (0 village .. 1 city) of each zone.
 var zone_start := PackedFloat32Array()
 var zone_biome := PackedInt32Array()
@@ -70,6 +75,11 @@ func finish(settings: TunnelSettings) -> void:
 		total += l
 		s[i + 1] = total
 	length = total
+	point_rights.resize(n)
+	for i in n:
+		var a := rights[maxi(i - 1, 0)] if n > 1 else Vector3.RIGHT
+		var b := rights[mini(i, n - 2)] if n > 1 else Vector3.RIGHT
+		point_rights[i] = (a + b).normalized() if (a + b).length_squared() > 0.0001 else b
 	max_radius = 0.0
 	for r in radius:
 		max_radius = maxf(max_radius, r)
@@ -78,8 +88,6 @@ func finish(settings: TunnelSettings) -> void:
 	for p in points:
 		box = box.expand(p)
 	box = box.grow(grow)
-	for i in shafts.size():
-		box = box.expand(Vector3(shafts[i].x, shaft_tops[i] + 60.0, shafts[i].y))
 	aabb = box
 	biome_blend = settings.biome_blend
 	uv_offset = float(absi(id) % 61) * 6000.0
@@ -162,6 +170,60 @@ func point_at(at: float) -> Vector3:
 	var l := locate(at)
 	var i := int(l.x)
 	return points[i].lerp(points[i + 1], l.y)
+
+
+## Right vector that turns smoothly round bends (between the point rights).
+func smooth_right_at(at: float) -> Vector3:
+	if points.size() < 2:
+		return Vector3.RIGHT
+	var l := locate(at)
+	var i := int(l.x)
+	return point_rights[i].slerp(point_rights[i + 1], l.y).normalized()
+
+
+## Distance along (x) and from the centreline (y) of the point on the tunnel nearest p.
+func project(p: Vector3) -> Vector2:
+	if points.size() < 2:
+		return Vector2(0.0, p.distance_to(points[0]))
+	var k := nearest_segment(p)
+	var a := points[k]
+	var t := clampf((p - a).dot(dirs[k]), 0.0, seg_len[k])
+	return Vector2(s[k] + t, p.distance_to(a + dirs[k] * t))
+
+
+## Which sweep stretch `at` lies in, or -1.
+func sweep_index(at: float) -> int:
+	for i in sweeps.size():
+		if at >= sweeps[i].x and at <= sweeps[i].y:
+			return i
+	return -1
+
+
+## 1 well inside a sweep stretch, easing to 0 towards its ends (terraces flatten out to
+## meet the caverns), 0 outside.
+func taper_at(at: float, distance: float) -> float:
+	var i := sweep_index(at)
+	if i < 0:
+		return 0.0
+	var d := minf(at - sweeps[i].x, sweeps[i].y - at)
+	return smoothstep(0.0, maxf(distance, 1.0), d)
+
+
+## Sets the sweep stretches: from `from` to `to`, less the gaps (x = start, y = end).
+## Stretches shorter than `min_length` are dropped.
+func set_sweeps(from: float, to: float, gaps: PackedVector2Array, min_length: float) -> void:
+	sweeps.clear()
+	var cuts: Array[Vector2] = []
+	for g in gaps:
+		cuts.append(g)
+	cuts.sort_custom(func(a: Vector2, b: Vector2) -> bool: return a.x < b.x)
+	var at := from
+	for g in cuts:
+		if g.x > at and minf(g.x, to) - at >= min_length:
+			sweeps.append(Vector2(at, minf(g.x, to)))
+		at = maxf(at, g.y)
+	if to - at >= min_length:
+		sweeps.append(Vector2(at, to))
 
 
 func right_at(at: float) -> Vector3:

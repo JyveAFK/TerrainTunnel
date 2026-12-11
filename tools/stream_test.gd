@@ -15,6 +15,10 @@ func _arg(name: String, def: float) -> float:
 	return def
 
 
+func settings_max_lod(world: TunnelWorld) -> int:
+	return world.settings.section_lod_max
+
+
 func _run() -> void:
 	var speed := _arg("speed", 60.0)
 	var seconds := _arg("seconds", 20.0)
@@ -84,8 +88,17 @@ func _run() -> void:
 		if frames % 30 == 0:
 			# Detail under the camera and 150 m ahead, on the floor: wanted minus shown.
 			for ahead_m: float in [0.0, 150.0]:
-				var q := edge.point_at(clampf(at + dir * ahead_m, 0.0, edge.length))
-				q.y = edge.floor_height_at(clampf(at + dir * ahead_m, 0.0, edge.length)) + 1.0
+				var s_at := clampf(at + dir * ahead_m, 0.0, edge.length)
+				# Terraced sections: level 0 is the finest, so shown minus wanted.
+				var sl := world.section_lod_at(edge, s_at)
+				if sl.y >= 0:
+					lag_sum += float(sl.x - sl.y) if sl.x >= 0 else float(settings_max_lod(world) + 1 - sl.y)
+					lag_n += 1
+					if sl.x == sl.y:
+						lag_ok += 1
+					continue
+				var q := edge.point_at(s_at)
+				q.y = edge.floor_height_at(s_at) + 1.0
 				var l := world.lod_at(q)
 				if l.y >= 0:
 					lag_sum += float(l.y - maxi(l.x, 0)) if l.x >= 0 else float(l.y + 1)
