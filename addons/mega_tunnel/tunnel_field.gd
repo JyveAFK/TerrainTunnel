@@ -17,6 +17,14 @@ var openings: Array = []
 ## is found by stepping from the last one. When false (scattered queries), every query
 ## searches from scratch.
 var coherent := true
+## Grid cell size this field is sampled at (0 = full detail). Detail smaller than the cells
+## is swapped for its average, so coarse chunks sit where the fine ones do on average
+## instead of standing proud of them where they meet.
+var cell_size := 0.0:
+	set(v):
+		cell_size = v
+		_ledge_keep = 1.0 - smoothstep(_ledge_spacing * 0.2, _ledge_spacing * 0.55, v)
+var _ledge_keep := 1.0
 
 var _guess := PackedInt32Array()
 var _shafts := PackedVector4Array()
@@ -91,6 +99,7 @@ func _wall_displacement(p: Vector3) -> float:
 	var f := p.y / _ledge_spacing + 0.35 * settings.detail_noise(p)
 	f -= floorf(f)
 	var ledge := _ledge_depth * smoothstep(0.3, 0.85, f) * (1.0 - smoothstep(0.85, 1.0, f))
+	ledge = lerpf(_ledge_depth * 0.4, ledge, _ledge_keep)
 	return n * _wall_amount + ledge
 
 

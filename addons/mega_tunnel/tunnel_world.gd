@@ -491,6 +491,7 @@ func _build(key: Vector4i, edges: Array, openings: Array) -> void:
 	var t0 := Time.get_ticks_usec()
 	var box := _chunk_box(key)
 	var field := TunnelField.new(settings, edges, openings, box.get_center(), true, _job_box(key))
+	field.cell_size = box.size.x / float(chunk_resolution)
 	var r := TunnelMesher.build(field, box.position, box.size.x, chunk_resolution)
 	var mesh: ArrayMesh = null
 	var shape: ConcavePolygonShape3D = null
