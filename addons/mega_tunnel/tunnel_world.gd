@@ -1,0 +1,701 @@
+class_name TunnelWorld
+extends Node3D
+## Streams the tunnel network around a target (usually the camera): rock chunks with finer
+## detail close by, the river, and the biome props.
+##
+## Chunks: cubes keyed Vector4i(level, x, y, z); level 0 is `root_size` wide and every level
+## halves it, down to `max_lod`. Only chunks the cave surface passes through are made. They
+## are built on worker threads (WorkerThreadPool) and added a few per frame. An old chunk
+## stays on screen until everything replacing it is built, so there are no holes and no
+## double draws; chunks nobody wants any more are freed (a small number are kept hidden in
+## case you turn back).
+
+signal progress(done: int, total: int)
+
+@export var settings: TunnelSettings
+## Chunks, water and props are built around this node. Empty = the current camera.
+@export var target: Node3D
+
+@export_group("Detail")
+@export var view_distance: float = 4000.0
+## Size of the biggest chunks (metres). Every chunk has the same grid, so this and max_lod
+## set the finest cell: 1024 / 2^5 / 16 = 2 m.
+@export var root_size: float = 1024.0
+@export_range(0, 7) var max_lod: int = 5
+## A chunk splits into eight when the target is nearer than its size times this.
+@export_range(0.8, 4.0) var lod_distance: float = 1.8
+## Grid cells along each side of a chunk.
+@export_range(4, 48) var chunk_resolution: int = 16
+
+@export_group("Streaming")
+## Worker jobs at once (0 = CPU threads - 2, between 1 and 6).
+@export var max_jobs: int = 0
+@export_range(1, 32) var chunks_per_frame: int = 6
+@export var use_threads: bool = true
+## Without threads: milliseconds of building per frame.
+@export_range(1.0, 30.0) var main_thread_budget_ms: float = 6.0
+## The target must move this far (metres) before the wanted chunks are worked out again.
+@export var reselect_distance: float = 12.0
+## Built chunks kept hidden after they stop being wanted, in case you come back.
+@export var keep_chunks: int = 300
+
+@export_group("Look")
+## Rock material. Empty = the built-in layered strata shader (shaders/tunnel_rock.gdshader).
+@export var rock_material: Material
+## River material. Empty = the NoiseTerrain water shader.
+@export var water_material: Material
+@export var water: bool = true
+## The rock casts shadows from both sides, so the sun only gets in through the skylights.
+@export var rock_shadows: bool = true
+
+@export_group("Props")
+@export var props: bool = true
+## Props are made within this distance (metres along the tunnels' bounding boxes).
+@export var prop_distance: float = 3000.0
+## Your own meshes for the props (empty = the built-in placeholders).
+@export var prop_set: TunnelPropSet
+
+@export_group("Entrances")
+## Host materials (with shaders/tunnel_cutout.gdshaderinc) that should hide their surface
+## over every tunnel mouth. Each TunnelEntrance also fills in its own host_materials.
+@export var cutout_materials: Array[ShaderMaterial] = []
+
+@export_group("Debug")
+## Tints each chunk by its detail level (red = biggest), with the built-in rock shader.
+@export var debug_lods: bool = false
+
+@export_group("Collision")
+## Trimesh collision on the finest chunks (for walking or driving inside).
+@export var collision: bool = false
+
+var network: TunnelNetwork
+
+var _chunks := {}          # key -> MeshInstance3D (or null when the chunk has no surface)
+var _shown := {}           # key -> true (on screen)
+var _desired := {}         # key -> true
+var _queue: Array = []     # keys waiting to be built
+var _running := {}         # key -> task id (-1 without threads)
+var _results: Array = []
+var _mutex := Mutex.new()
+var _candidates := {}      # key -> distance at the chunk's centre (cached surface test)
+var _candidate_rev := -1
+var _candidate_grads := {}  # key -> field direction at the centre (small chunks only)
+var _select_at := Vector3(INF, INF, INF)
+var _select_field: TunnelField
+var _select_field_at := Vector3(INF, INF, INF)
+var _closing := false
+var _rock_mat: Material
+var _water_mat: Material
+var _water: TunnelWater
+var _props: TunnelProps
+var _built_count := 0
+var _batch_total := 0
+var _batch_done := 0
+var _build_ms_total := 0.0
+var _entrances: Array = []
+var _y_band := Vector2.ZERO
+var _last_view_dir := Vector3.FORWARD
+
+
+func _ready() -> void:
+	if settings == null:
+		settings = TunnelSettings.new()
+	settings.prepare()
+	network = TunnelNetwork.new(settings)
+	_make_materials()
+	if water:
+		_water = TunnelWater.new()
+		_water.name = "River"
+		add_child(_water)
+		_water.setup(self, settings, _water_mat)
+	if props:
+		_props = TunnelProps.new()
+		_props.name = "Props"
+		add_child(_props)
+		_props.setup(self, settings, prop_set)
+	_update_band()
+	print("[TunnelWorld] seed %d, region %.0f m, radius %.0f m, finest cell %.2f m" % [
+		settings.seed, settings.region_size, settings.main_radius, root_size / float(1 << max_lod) / float(chunk_resolution)])
+
+
+## The heights chunks are looked for in: the network's band, stretched to take in every
+## entrance tunnel.
+func _update_band() -> void:
+	var top := settings.base_height + settings.height_range + settings.main_radius * (1.0 + settings.radius_variation) * settings.chamber_scale + settings.roof_thickness + 80.0
+	var bottom := settings.base_height - settings.height_range - settings.main_radius * 1.6 - 80.0
+	if network != null:
+		for o in network.get_openings():
+			var op: TunnelOpening = o
+			top = maxf(top, op.world_centre().y + op.collar_radius * 2.0 + 80.0)
+			bottom = minf(bottom, op.world_centre().y - op.collar_radius * 2.0 - 80.0)
+	_y_band = Vector2(bottom, top)
+
+
+func _exit_tree() -> void:
+	_closing = true
+	for key in _running.keys():
+		if _running[key] >= 0:
+			WorkerThreadPool.wait_for_task_completion(_running[key])
+	_running.clear()
+	if _props != null:
+		_props.shutdown()
+
+
+## Registers an entrance (TunnelEntrance calls this). Rebuilds what it touches.
+func add_entrance(entrance: Node3D) -> void:
+	if not _entrances.has(entrance):
+		_entrances.append(entrance)
+	_rebuild_entrances()
+
+
+func remove_entrance(entrance: Node3D) -> void:
+	_entrances.erase(entrance)
+	_rebuild_entrances()
+
+
+func _rebuild_entrances() -> void:
+	if network == null:
+		return
+	network.clear_entrances()
+	for ent in _entrances:
+		if is_instance_valid(ent) and ent.is_inside_tree():
+			var e: TunnelEdge = ent.call("_attach", self)
+			ent.set("edge", e)
+	_update_band()
+	_invalidate()
+
+
+## Throws away everything built (after a settings change, say) and starts again.
+func regenerate() -> void:
+	settings.prepare()
+	network.clear()
+	_update_band()
+	_rebuild_entrances()
+	_invalidate()
+
+
+func _invalidate() -> void:
+	for key in _chunks.keys():
+		var node = _chunks[key]
+		if node != null:
+			node.queue_free()
+	_chunks.clear()
+	_shown.clear()
+	_desired.clear()
+	_queue.clear()
+	_candidates.clear()
+	_candidate_grads.clear()
+	_select_at = Vector3(INF, INF, INF)
+	_select_field = null
+	if _water != null:
+		_water.clear()
+	if _props != null:
+		_props.clear()
+
+
+# ------------------------------------------------------------------ public helpers
+
+func get_target_position() -> Vector3:
+	var t := target
+	if t == null:
+		t = get_viewport().get_camera_3d() if is_inside_tree() else null
+	if t == null:
+		return Vector3.ZERO
+	return to_local(t.global_position)
+
+
+## Signed distance to the rock at a local position (negative = inside the caves).
+func get_distance(p: Vector3) -> float:
+	var box := AABB(p, Vector3.ZERO).grow(4.0)
+	network.ensure(p, 10.0)
+	var f := TunnelField.new(settings, network.edges_near(box), network.openings_near(box), p, false)
+	return f.distance(p)
+
+
+## The ground (or water) height below a local position, or NAN if p is in rock.
+func get_floor_height(p: Vector3, max_drop: float = 400.0) -> float:
+	var box := AABB(p - Vector3(0, max_drop, 0), Vector3(0, max_drop, 0)).grow(4.0)
+	network.ensure(p, 10.0)
+	var f := TunnelField.new(settings, network.edges_near(box), network.openings_near(box), p, false)
+	var d := f.distance(p)
+	if d > 0.0:
+		return NAN
+	var y := p.y
+	var travelled := 0.0
+	while travelled < max_drop:
+		var q := Vector3(p.x, y, p.z)
+		d = f.distance(q)
+		if d > -0.05:
+			return y
+		var step := maxf(-d * 0.8, 0.1)
+		y -= step
+		travelled += step
+	return NAN
+
+
+## Where we are: the nearest tunnel, its kind, distance along it and the biome weights.
+func describe(p: Vector3) -> Dictionary:
+	var box := AABB(p, Vector3.ZERO).grow(4.0)
+	network.ensure(p, 10.0)
+	var edges := network.edges_near(box)
+	var f := TunnelField.new(settings, edges, network.openings_near(box), p, false)
+	var d := f.probe(p)
+	if f.info_edge < 0:
+		return {"distance": d}
+	var e: TunnelEdge = edges[f.info_edge]
+	var w := e.biome_weights(f.info_s)
+	var best := 0
+	for b in w.size():
+		if w[b] > w[best]:
+			best = b
+	return {"distance": d, "edge": e, "kind": ["main", "side", "cavern", "entrance"][e.kind],
+		"along": f.info_s, "across": f.info_u, "above_floor": f.info_hf, "weights": w,
+		"biome": TunnelSettings.BIOME_NAMES[best], "urban": e.urban(f.info_s)}
+
+
+## A good place to start: the middle of the floor of the cavern nearest the origin, a few
+## metres up, and the direction of one of its tunnels.
+func find_start(height_above_floor: float = 30.0) -> Transform3D:
+	network.ensure(Vector3.ZERO, settings.region_size * 2.0)
+	var best: TunnelEdge = null
+	for e in network.all_edges():
+		var te: TunnelEdge = e
+		if te.kind == TunnelEdge.Kind.MAIN and (best == null or te.points[0].length() < best.points[0].length()):
+			best = te
+	if best == null:
+		return Transform3D(Basis(), Vector3(0, settings.base_height, 0))
+	var at := minf(best.length * 0.5, 900.0)
+	var p := best.point_at(at)
+	var y := best.floor_height_at(at) + height_above_floor
+	var dir := best.dir_at(at)
+	var pos := Vector3(p.x, y, p.z) + best.right_at(at) * (settings.channel_half_width * 2.5)
+	return Transform3D(Basis.looking_at(Vector3(dir.x, 0.0, dir.z).normalized(), Vector3.UP), pos)
+
+
+func get_chunk_count() -> int:
+	return _shown.size()
+
+
+func get_pending_count() -> int:
+	return _queue.size() + _running.size()
+
+
+func get_built_count() -> int:
+	return _built_count
+
+
+func get_average_build_ms() -> float:
+	return _build_ms_total / maxf(float(_built_count), 1.0)
+
+
+func is_loading() -> bool:
+	return _select_at.x == INF or not _queue.is_empty() or not _running.is_empty()
+
+
+func get_prop_count() -> int:
+	return _props.get_instance_count() if _props != null else 0
+
+
+# ------------------------------------------------------------------ streaming
+
+func _process(_delta: float) -> void:
+	if _closing:
+		return
+	var pos := get_target_position()
+	var cam := get_viewport().get_camera_3d()
+	if cam != null:
+		_last_view_dir = (global_transform.basis.inverse() * -cam.global_transform.basis.z).normalized()
+	if network.revision != _candidate_rev:
+		_candidates.clear()
+		_candidate_grads.clear()
+		_candidate_rev = network.revision
+		_select_at = Vector3(INF, INF, INF)
+	if _select_at.x == INF or pos.distance_to(_select_at) > reselect_distance:
+		network.ensure(pos, view_distance)
+		_select(pos)
+	_start_jobs()
+	_collect()
+	if _water != null:
+		_water.update(pos)
+	if _props != null:
+		_props.update(pos)
+
+
+func _chunk_size(lod: int) -> float:
+	return root_size / float(1 << lod)
+
+
+func _chunk_box(key: Vector4i) -> AABB:
+	var size := _chunk_size(key.x)
+	return AABB(Vector3(key.y, key.z, key.w) * size, Vector3(size, size, size))
+
+
+func _field_for_select(pos: Vector3) -> TunnelField:
+	if _select_field == null or pos.distance_to(_select_field_at) > view_distance * 0.25:
+		var box := AABB(pos, Vector3.ZERO).grow(view_distance * 1.3)
+		_select_field = TunnelField.new(settings, network.edges_near(box), network.openings_near(box), pos, false)
+		_select_field_at = pos
+	return _select_field
+
+
+var _select_ms := 0.0
+var _select_ms_max := 0.0
+var _select_evals := 0
+
+
+## Numbers for tools and the HUD.
+func get_stats() -> Dictionary:
+	var per_lod := []
+	per_lod.resize(max_lod + 1)
+	per_lod.fill(0)
+	var empty := []
+	empty.resize(max_lod + 1)
+	empty.fill(0)
+	for key in _shown:
+		per_lod[key.x] += 1
+		if _chunks.get(key) == null:
+			empty[key.x] += 1
+	return {"shown_per_lod": per_lod, "empty_shown": empty, "select_ms": _select_ms, "select_ms_max": _select_ms_max,
+		"select_evals": _select_evals, "candidates_cached": _candidates.size(), "kept": _chunks.size() - _shown.size(),
+		"water_tiles": _water.get_tile_count() if _water != null else 0, "prop_tiles": _props.get_tile_count() if _props != null else 0}
+
+
+func _select(pos: Vector3) -> void:
+	var t0 := Time.get_ticks_usec()
+	_select_evals = 0
+	_select_at = pos
+	var field := _field_for_select(pos)
+	var wanted := {}
+	var lo := Vector3i(floori((pos.x - view_distance) / root_size), floori(_y_band.x / root_size), floori((pos.z - view_distance) / root_size))
+	var hi := Vector3i(floori((pos.x + view_distance) / root_size), floori(_y_band.y / root_size), floori((pos.z + view_distance) / root_size))
+	for z in range(lo.z, hi.z + 1):
+		for y in range(lo.y, hi.y + 1):
+			for x in range(lo.x, hi.x + 1):
+				_visit(Vector4i(0, x, y, z), pos, field, wanted)
+	_desired = wanted
+	_queue.clear()
+	for key in _desired:
+		if not _chunks.has(key) and not _running.has(key):
+			_queue.append(key)
+	_queue.sort_custom(func(a, b): return _urgency(a, pos) > _urgency(b, pos))
+	_batch_total = _queue.size()
+	_batch_done = 0
+	_resolve()
+	_select_ms = float(Time.get_ticks_usec() - t0) / 1000.0
+	_select_ms_max = maxf(_select_ms_max, _select_ms)
+
+
+## Pops from the back, so the most urgent sort last.
+func _urgency(key: Vector4i, pos: Vector3) -> float:
+	var box := _chunk_box(key)
+	var size := box.size.x
+	var c := box.get_center()
+	var d := maxf(pos.distance_to(c) - size * 0.866, 0.0) / size
+	var to := (c - pos)
+	var facing := 1.0
+	if to.length() > size:
+		facing = lerpf(3.0, 1.0 / 3.0, to.normalized().dot(_last_view_dir) * 0.5 + 0.5)
+	var score := d * facing
+	if key.x <= 1:
+		score -= 100.0 # Big chunks first: they are the safety net.
+	return -score
+
+
+func _is_candidate(key: Vector4i, field: TunnelField) -> bool:
+	var d = _candidates.get(key)
+	if d == null:
+		var box := _chunk_box(key)
+		d = field.distance(box.get_center())
+		_candidates[key] = d
+		_select_evals += 1
+	var size := _chunk_size(key.x)
+	var half := size * 0.866
+	var ad: float = absf(d)
+	if ad > half * 1.3 + 4.0:
+		return false
+	if not field.openings.is_empty():
+		var c := _chunk_box(key).get_center()
+		for o in field.openings:
+			if (o as TunnelOpening).clips_ball(c, half + 4.0):
+				return false
+	if ad < size * 0.5 or (size > 160.0 and d < 0.0):
+		return true
+	# Treat the surface as flat and see if it can reach the cube. Safe in the rock (tunnel
+	# walls curve away from there) and for small chunks; big chunks in the air are kept, as
+	# the walls curve round them.
+	var g = _candidate_grads.get(key)
+	if g == null:
+		var c := _chunk_box(key).get_center()
+		g = field.gradient(c, size * 0.25).normalized()
+		_candidate_grads[key] = g
+		_select_evals += 4
+	var gv: Vector3 = g
+	var extent := size * 0.5 * (absf(gv.x) + absf(gv.y) + absf(gv.z))
+	return ad <= extent * 1.2 + 3.0
+
+
+func _visit(key: Vector4i, pos: Vector3, field: TunnelField, wanted: Dictionary) -> void:
+	var box := _chunk_box(key)
+	var size := box.size.x
+	var near := box.get_center().distance_to(pos) - size * 0.866
+	if near > view_distance:
+		return
+	if not _is_candidate(key, field):
+		return
+	if key.x < max_lod and near < size * lod_distance:
+		var l := key.x + 1
+		var b := Vector3i(key.y, key.z, key.w) * 2
+		for c in 8:
+			_visit(Vector4i(l, b.x + (c & 1), b.y + ((c >> 1) & 1), b.z + ((c >> 2) & 1)), pos, field, wanted)
+		return
+	wanted[key] = true
+
+
+static func _parent(key: Vector4i) -> Vector4i:
+	return Vector4i(key.x - 1, key.y >> 1, key.z >> 1, key.w >> 1)
+
+
+func _start_jobs() -> void:
+	if not use_threads:
+		var start := Time.get_ticks_usec()
+		while not _queue.is_empty():
+			var key: Vector4i = _queue.pop_back()
+			_running[key] = -1
+			_build(key, _job_edges(key), _job_openings(key))
+			if float(Time.get_ticks_usec() - start) >= main_thread_budget_ms * 1000.0:
+				break
+		return
+	var limit := max_jobs if max_jobs > 0 else clampi(OS.get_processor_count() - 2, 1, 6)
+	while _running.size() < limit and not _queue.is_empty():
+		var key: Vector4i = _queue.pop_back()
+		_running[key] = WorkerThreadPool.add_task(_build.bind(key, _job_edges(key), _job_openings(key)), false, "Tunnel chunk")
+
+
+func _job_box(key: Vector4i) -> AABB:
+	var box := _chunk_box(key)
+	return box.grow(box.size.x / float(chunk_resolution) * 2.0 + 2.0)
+
+
+func _job_edges(key: Vector4i) -> Array:
+	return network.edges_near(_job_box(key))
+
+
+func _job_openings(key: Vector4i) -> Array:
+	return network.openings_near(_job_box(key))
+
+
+## Worker thread: build one chunk's mesh.
+func _build(key: Vector4i, edges: Array, openings: Array) -> void:
+	if _closing:
+		return
+	var t0 := Time.get_ticks_usec()
+	var box := _chunk_box(key)
+	var field := TunnelField.new(settings, edges, openings, box.get_center(), true, _job_box(key))
+	field.cell_size = box.size.x / float(chunk_resolution)
+	var r := TunnelMesher.build(field, box.position, box.size.x, chunk_resolution)
+	var mesh: ArrayMesh = null
+	var shape: ConcavePolygonShape3D = null
+	if r.has("arrays"):
+		mesh = ArrayMesh.new()
+		mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, r.arrays)
+	var result := {"key": key, "mesh": mesh, "ms": float(Time.get_ticks_usec() - t0) / 1000.0, "evals": r.get("evals", 0)}
+	_mutex.lock()
+	_results.append(result)
+	_mutex.unlock()
+
+
+func _collect() -> void:
+	_mutex.lock()
+	var take := mini(chunks_per_frame, _results.size())
+	var ready := _results.slice(0, take)
+	_results = _results.slice(take)
+	_mutex.unlock()
+	if ready.is_empty():
+		return
+	for r in ready:
+		var key: Vector4i = r.key
+		if _running.has(key) and _running[key] >= 0:
+			WorkerThreadPool.wait_for_task_completion(_running[key])
+		_running.erase(key)
+		_batch_done += 1
+		_built_count += 1
+		_build_ms_total += r.ms
+		if _chunks.has(key):
+			continue
+		var node: MeshInstance3D = null
+		if r.mesh != null:
+			node = MeshInstance3D.new()
+			node.mesh = r.mesh
+			node.material_override = _rock_mat
+			node.position = _chunk_box(key).position
+			node.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_DOUBLE_SIDED if rock_shadows else GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+			node.visible = false
+			node.name = "Chunk_%d_%d_%d_%d" % [key.x, key.y, key.z, key.w]
+			if debug_lods:
+				node.set_instance_shader_parameter("debug_lod", float(key.x))
+			add_child(node)
+			if collision and key.x >= max_lod:
+				_add_collision(node)
+		_chunks[key] = node
+	_resolve()
+	progress.emit(_batch_done, _batch_total)
+
+
+func _add_collision(node: MeshInstance3D) -> void:
+	var body := StaticBody3D.new()
+	var shape := CollisionShape3D.new()
+	shape.shape = node.mesh.create_trimesh_shape()
+	body.add_child(shape)
+	node.add_child(body)
+
+
+## Decides what is on screen: an old chunk goes only when every wanted chunk overlapping it
+## is built (then they all swap in the same frame); a wanted chunk shows once nothing old
+## overlaps it.
+func _resolve() -> void:
+	# Wanted chunks under each ancestor.
+	var below := {}
+	for d in _desired:
+		var k: Vector4i = d
+		while k.x > 0:
+			k = _parent(k)
+			if below.has(k):
+				below[k].append(d)
+			else:
+				below[k] = [d]
+	var hide: Array = []
+	for c in _shown.keys():
+		if _desired.has(c):
+			continue
+		var over: Array = below.get(c, []).duplicate()
+		var k: Vector4i = c
+		while k.x > 0:
+			k = _parent(k)
+			if _desired.has(k):
+				over.append(k)
+		var ready := true
+		for o in over:
+			if not _chunks.has(o):
+				ready = false
+				break
+		if ready:
+			hide.append(c)
+	for c in hide:
+		_set_shown(c, false)
+	# Shown chunks under each ancestor.
+	var shown_below := {}
+	for s in _shown:
+		var k: Vector4i = s
+		while k.x > 0:
+			k = _parent(k)
+			shown_below[k] = true
+	for d in _desired:
+		if _shown.has(d) or not _chunks.has(d):
+			continue
+		if shown_below.has(d):
+			continue
+		var blocked := false
+		var k: Vector4i = d
+		while k.x > 0:
+			k = _parent(k)
+			if _shown.has(k):
+				blocked = true
+				break
+		if not blocked:
+			_set_shown(d, true)
+	_trim()
+
+
+func _set_shown(key: Vector4i, on: bool) -> void:
+	if on:
+		_shown[key] = true
+	else:
+		_shown.erase(key)
+	var node = _chunks.get(key)
+	if node != null:
+		(node as MeshInstance3D).visible = on
+
+
+## Frees hidden chunks nobody wants, beyond the few kept for turning back.
+func _trim() -> void:
+	var spare: Array = []
+	for key in _chunks:
+		if not _shown.has(key) and not _desired.has(key):
+			spare.append(key)
+	if spare.size() <= keep_chunks:
+		return
+	var pos := _select_at
+	spare.sort_custom(func(a, b): return _chunk_box(a).get_center().distance_squared_to(pos) < _chunk_box(b).get_center().distance_squared_to(pos))
+	for i in range(keep_chunks, spare.size()):
+		var node = _chunks[spare[i]]
+		if node != null:
+			node.queue_free()
+		_chunks.erase(spare[i])
+
+
+# ------------------------------------------------------------------ materials
+
+func _make_materials() -> void:
+	var grey := NoiseTexture2D.new()
+	grey.width = 256
+	grey.height = 256
+	grey.seamless = true
+	grey.generate_mipmaps = true
+	var grey_noise := FastNoiseLite.new()
+	grey_noise.seed = settings.seed
+	grey_noise.frequency = 0.03
+	grey_noise.fractal_octaves = 4
+	grey.noise = grey_noise
+	var bumps: NoiseTexture2D = grey.duplicate()
+	bumps.as_normal_map = true
+	bumps.bump_strength = 6.0
+	_rock_mat = rock_material
+	if _rock_mat == null:
+		var m := ShaderMaterial.new()
+		m.shader = load("res://addons/mega_tunnel/shaders/tunnel_rock.gdshader")
+		m.set_shader_parameter("detail_noise", grey)
+		m.set_shader_parameter("detail_normal", bumps)
+		_rock_mat = m
+	if _rock_mat is ShaderMaterial:
+		var sm := _rock_mat as ShaderMaterial
+		sm.set_shader_parameter("channel_half_width", settings.channel_half_width)
+		sm.set_shader_parameter("pool_widening", settings.pool_widening)
+		sm.set_shader_parameter("field_seed", settings.seed)
+	_water_mat = water_material
+	if _water_mat == null and water:
+		var w := ShaderMaterial.new()
+		w.shader = load("res://addons/mega_tunnel/shaders/water.gdshader")
+		w.set_shader_parameter("wave_normal", bumps)
+		_water_mat = w
+
+
+## Fills the cutout uniforms (see shaders/tunnel_cutout.gdshaderinc) on these materials
+## and on cutout_materials, from every entrance's mouth.
+func push_cutouts(materials: Array = []) -> void:
+	var inverses: Array[Projection] = []
+	var sizes := PackedVector4Array()
+	for o in network.get_openings():
+		var op: TunnelOpening = o
+		var xf := global_transform * op.xf
+		inverses.append(Projection(xf.affine_inverse()))
+		sizes.append(Vector4(op.cut_radius, op.cut_depth, op.bulge + 2.0, 0.0))
+		if inverses.size() >= 8:
+			break
+	while inverses.size() < 8:
+		inverses.append(Projection.IDENTITY)
+		sizes.append(Vector4.ZERO)
+	var all: Array = cutout_materials.duplicate()
+	for m in materials:
+		if m != null and not all.has(m):
+			all.append(m)
+	for m in all:
+		var sm := m as ShaderMaterial
+		if sm == null:
+			continue
+		sm.set_shader_parameter("tunnel_cut_inverse", inverses)
+		sm.set_shader_parameter("tunnel_cut_size", sizes)
+		sm.set_shader_parameter("tunnel_cut_count", mini(network.get_openings().size(), 8))
+
+
+func get_rock_material() -> Material:
+	return _rock_mat
