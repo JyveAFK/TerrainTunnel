@@ -41,6 +41,9 @@ signal progress(done: int, total: int)
 @export var reselect_distance: float = 20.0
 ## Built chunks kept hidden after they stop being wanted, in case you come back.
 @export var keep_chunks: int = 300
+## Finished tunnel meshes added to the scene per frame at most (the rest wait for the next
+## frame). Lower = smoother frames while moving, higher = the tunnel fills in sooner.
+@export_range(1, 64) var sections_per_frame: int = 8
 ## Above this speed (m/s) the finest level is skipped, and one more level for each doubling,
 ## as nobody sees 2 m detail flash past and it can't be built fast enough anyway.
 ## 0 = always full detail.
@@ -65,6 +68,16 @@ signal progress(done: int, total: int)
 ## The structural ribs and floor plates where terraces meet an entrance mouth, and the
 ## collars of skylight shafts. Empty = plain concrete grey.
 @export var rib_material: Material
+## The flat walls closing the tunnel's ends (they have planar UVs: x across, y up, in metres,
+## not the walls' unwrap). Empty = the roof material.
+@export var end_wall_material: Material
+## Replaces the closed end wall(s) with your own scene (a structure, or a way out to the far
+## side of the island). It is placed at the end of the tunnel like a TunnelEntrance: origin
+## on the centreline at the very end, +Z pointing out of the tunnel (away from the inside),
+## +Y up, 1 unit = 1 metre. If its root has fit_tunnel(half_width, half_height, floor_y) it
+## is called with the tunnel's half-width, its radius (half the height) and the bank level
+## below the origin (negative), so it can size itself. Empty = the generated end wall.
+@export var end_wall_scene: PackedScene
 
 @export_group("Look")
 @export var water: bool = true
@@ -131,6 +144,7 @@ var _covered := {}          # key -> true when terraced sections draw all of the
 var _select_task := -1        # WorkerThreadPool task working out the wanted chunks, or -1
 var _select_wanted: Dictionary = {}
 var _select_pos := Vector3.ZERO
+var _end_nodes: Array[Node3D] = []
 
 
 func _ready() -> void:
@@ -142,7 +156,7 @@ func _ready() -> void:
 	_sections = TunnelSections.new()
 	_sections.name = "Sections"
 	add_child(_sections)
-	_sections.setup(self, settings, _floor_mat, _roof_mat, _rib_mat)
+	_sections.setup(self, settings, _floor_mat, _roof_mat, _rib_mat, end_wall_material, end_wall_scene == null)
 	if water:
 		_water = TunnelWater.new()
 		_water.name = "River"
@@ -154,6 +168,7 @@ func _ready() -> void:
 		add_child(_props)
 		_props.setup(self, settings, prop_set, structure_material, greenery_material)
 	_update_band()
+	_place_end_scenes()
 	print("[TunnelWorld] seed %d, size %s, radius %.0f m, width %.0f m, length %.0f m" % [
 		settings.seed, ["small", "medium", "large", "extra large"][int(settings.size)], settings.tunnel_radius(),
 		settings.tunnel_radius() * settings.width_stretch * 2.0, network.get_tunnel().length])
@@ -198,7 +213,47 @@ func _rebuild_entrances() -> void:
 			var e: TunnelEdge = ent.call("_attach", self)
 			ent.set("edge", e)
 	_update_band()
+	_place_end_scenes()
 	_invalidate()
+
+
+## Puts end_wall_scene at each closed end of the tunnel (the far end, and the start when no
+## entrance opens it). See end_wall_scene for the convention.
+func _place_end_scenes() -> void:
+	for n in _end_nodes:
+		if is_instance_valid(n):
+			remove_child(n)
+			n.queue_free()
+	_end_nodes.clear()
+	if end_wall_scene == null or network == null:
+		return
+	var edge: TunnelEdge = network.get_tunnel()
+	if edge == null:
+		return
+	var ends: Array[int] = [1]
+	if not edge.open_start and not edge.field_at_start:
+		ends.append(0)
+	for which in ends:
+		# Where the terraced stretch (and so the end wall it would have) stops.
+		var at := 0.0 if which == 0 else edge.length
+		if not edge.sweeps.is_empty():
+			at = edge.sweeps[0].x if which == 0 else edge.sweeps[edge.sweeps.size() - 1].y
+		var pr := TunnelProfile.make(edge, settings, at)
+		var fwd := Vector3.UP.cross(pr.right).normalized()
+		var out := -fwd if which == 0 else fwd
+		var basis := Basis(Vector3.UP.cross(out).normalized(), Vector3.UP, out)
+		var inst := end_wall_scene.instantiate()
+		var node := inst as Node3D
+		if node == null:
+			push_warning("TunnelWorld: end_wall_scene's root must be a Node3D.")
+			inst.free()
+			return
+		node.name = "EndWall%d" % which
+		add_child(node)
+		node.transform = Transform3D(basis, pr.centre)
+		if node.has_method("fit_tunnel"):
+			node.call("fit_tunnel", pr.hw, pr.r, -pr.fd)
+		_end_nodes.append(node)
 
 
 ## Throws away everything built (after a settings change, say) and starts again.
@@ -207,6 +262,7 @@ func regenerate() -> void:
 	network.clear()
 	_update_band()
 	_rebuild_entrances()
+	_place_end_scenes()
 	_invalidate()
 
 

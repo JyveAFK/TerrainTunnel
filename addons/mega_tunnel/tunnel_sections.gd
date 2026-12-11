@@ -1,14 +1,20 @@
 class_name TunnelSections
 extends Node3D
-## Streams the terraced sections of every tunnel round the target: each terraced stretch
-## (TunnelEdge.sweeps) is cut into sections `section_length` long, each built on a worker
-## thread (TunnelSectionMesher) at a level of detail picked by its distance, and rebuilt in
-## place when that level changes, so there are never holes while it catches up.
+## Streams the terraced tunnel round the target: the terraced stretch (TunnelEdge.sweeps) is
+## cut into pieces `section_length` long, each piece into parts (TunnelSectionMesher.PART_*),
+## each part built on a worker thread at a level of detail picked by its own distance, and
+## rebuilt in place when that level changes, so there are never holes while it catches up.
 ##
-## Build order: missing sections first, then ones that need more detail, then less; within
-## each, nearest first, with what is in front counting as three times closer and what is
-## behind as three times further. The order is worked out again whenever the target moves
-## `reselect_distance` metres or the view turns more than `resort_degrees`.
+## Far away, where every part is at the coarsest level, runs of `far_merge` pieces are built
+## as one merged mesh (a block), for fewer draw calls. A block replaces its parts once it is
+## built; when something in it needs more detail again, its parts are rebuilt first (hidden)
+## and swap in together when the block goes.
+##
+## Build order: missing parts first, then ones that need more detail, then less, then blocks;
+## within each, nearest first, with what is in front counting as three times closer and what
+## is behind as three times further. The order is worked out again whenever the target moves
+## `reselect_distance` metres or the view turns more than `resort_degrees`. At most
+## TunnelWorld.sections_per_frame finished meshes are added per frame.
 
 ## Turning the view this far (degrees) re-sorts the build queue.
 @export var resort_degrees: float = 15.0
@@ -18,7 +24,9 @@ var _settings: TunnelSettings
 var _floor_mat: Material
 var _roof_mat: Material
 var _rib_mat: Material
-var _sections := {}        # Vector3i(edge id, index, stretch) -> _Section
+var _end_mat: Material
+var _sections := {}        # Vector3i(edge id, index, stretch * PART_COUNT + part) -> _Section
+var _blocks := {}          # Vector3i(edge id, -1 - block index, stretch) -> _Block
 var _queue: Array[Vector3i] = []
 var _running := {}         # key -> task id (-1 without threads)
 var _results: Array = []
@@ -31,6 +39,7 @@ var _built := 0
 var _build_ms := 0.0
 var _ms_max := 0.0
 var _vertices := 0
+var _caps := true
 
 
 class _Section:
@@ -44,17 +53,32 @@ class _Section:
 	var part: int = 0
 	var box := AABB()
 	var want: int = 0          # level wanted now
-	var lod: int = -1          # level on screen (-1 = nothing yet)
+	var lod: int = -1          # level on screen (-1 = nothing yet, -2 = rebuild at its level)
 	var node: MeshInstance3D
 	var gap: float = 0.0       # metres from the target to the box at the last selection
+	var merged := false        # drawn by its block instead
 
 
-func setup(world: TunnelWorld, settings: TunnelSettings, floor_mat: Material, roof_mat: Material, rib_mat: Material) -> void:
+class _Block:
+	var key := Vector3i.ZERO
+	var edge: TunnelEdge
+	var stretch: int = 0
+	var k0: int = 0            # first and last piece index
+	var k1: int = 0
+	var wanted := false
+	var dirty := true          # needs (re)building
+	var node: MeshInstance3D
+	var gap: float = 0.0
+
+
+func setup(world: TunnelWorld, settings: TunnelSettings, floor_mat: Material, roof_mat: Material, rib_mat: Material, end_mat: Material = null, caps: bool = true) -> void:
 	_world = world
 	_settings = settings
 	_floor_mat = floor_mat
 	_roof_mat = roof_mat
 	_rib_mat = rib_mat
+	_end_mat = end_mat if end_mat != null else roof_mat
+	_caps = caps
 
 
 func shutdown() -> void:
@@ -73,16 +97,22 @@ func clear() -> void:
 		var sec: _Section = _sections[key]
 		if sec.node != null:
 			sec.node.queue_free()
+	for key: Vector3i in _blocks:
+		var bl: _Block = _blocks[key]
+		if bl.node != null:
+			bl.node.queue_free()
 	_sections.clear()
+	_blocks.clear()
 	_queue.clear()
+	_vertices = 0
 	_mutex.lock()
 	_results.clear()
 	_mutex.unlock()
 	_select_at = Vector3(INF, INF, INF)
 
 
-## Holes in the ceilings: x, z, radius, lowest y (network-local). Rebuilds the sections
-## they touch.
+## Holes in the ceilings: x, z, radius, lowest y (network-local). Rebuilds the parts and
+## blocks they touch.
 func set_shafts(shafts: PackedVector4Array) -> void:
 	var old := _shafts
 	_shafts = shafts
@@ -90,6 +120,12 @@ func set_shafts(shafts: PackedVector4Array) -> void:
 		var sec: _Section = _sections[key]
 		if _touches(sec.box, old) or _touches(sec.box, shafts):
 			sec.lod = -2 if sec.lod >= 0 else sec.lod # rebuild at the same level
+	for key: Vector3i in _blocks:
+		var bl: _Block = _blocks[key]
+		for k in range(bl.k0, bl.k1 + 1):
+			var sec: _Section = _sections.get(_part_key(bl.edge, k, bl.stretch, TunnelSectionMesher.PART_ROOF))
+			if sec != null and (_touches(sec.box, old) or _touches(sec.box, shafts)):
+				bl.dirty = true
 	_select_at = Vector3(INF, INF, INF)
 
 
@@ -98,6 +134,10 @@ static func _touches(box: AABB, shafts: PackedVector4Array) -> bool:
 		if sh.x + sh.z > box.position.x and sh.x - sh.z < box.end.x and sh.y + sh.z > box.position.z and sh.y - sh.z < box.end.z:
 			return true
 	return false
+
+
+static func _part_key(edge: TunnelEdge, k: int, stretch: int, part: int) -> Vector3i:
+	return Vector3i(edge.id, k, stretch * TunnelSectionMesher.PART_COUNT + part)
 
 
 func get_section_count() -> int:
@@ -113,7 +153,7 @@ func get_running_count() -> int:
 
 
 func is_loading() -> bool:
-	return _select_at.x == INF or not _queue.is_empty() or not _running.is_empty()
+	return _select_at.x == INF or not _queue.is_empty() or not _running.is_empty() or not _results.is_empty()
 
 
 func get_stats() -> Dictionary:
@@ -121,20 +161,31 @@ func get_stats() -> Dictionary:
 	per_lod.resize(_settings.section_lod_max + 1)
 	per_lod.fill(0)
 	var behind := 0
+	var merged := 0
+	var meshes := 0
 	for key: Vector3i in _sections:
 		var sec: _Section = _sections[key]
-		if sec.lod >= 0:
+		if sec.merged:
+			merged += 1
+		elif sec.lod >= 0:
 			per_lod[sec.lod] += 1
 			if sec.lod != sec.want:
 				behind += 1
+		if sec.node != null:
+			meshes += 1
+	var blocks := 0
+	for key: Vector3i in _blocks:
+		if (_blocks[key] as _Block).node != null:
+			blocks += 1
 	return {"sections": _sections.size(), "sections_per_lod": per_lod, "sections_off_level": behind,
+		"sections_merged": merged, "section_blocks": blocks, "section_meshes": meshes + blocks,
 		"section_queue": _queue.size(), "sections_built": _built,
 		"section_avg_ms": snappedf(_build_ms / maxf(float(_built), 1.0), 0.1), "section_max_ms": snappedf(_ms_max, 0.1),
 		"section_vertices": _vertices}
 
 
 ## Level on screen and level wanted for the river and lower terraces (the inner parts, the
-## coarser of the two sides) of the section holding distance `at` along `edge`:
+## coarser of the two sides) of the piece holding distance `at` along `edge`:
 ## Vector2i(shown, wanted), x = -1 when nothing is drawn there yet, Vector2i(-1, -1) when it
 ## isn't a section.
 func lod_at(edge: TunnelEdge, at: float) -> Vector2i:
@@ -143,14 +194,14 @@ func lod_at(edge: TunnelEdge, at: float) -> Vector2i:
 		return Vector2i(-1, -1)
 	var out := Vector2i(-2, -1)
 	for part: int in [0, 2]:
-		var key := Vector3i(edge.id, floori(at / _settings.section_length), stretch * TunnelSectionMesher.PART_COUNT + part)
-		var sec: _Section = _sections.get(key)
+		var sec: _Section = _sections.get(_part_key(edge, floori(at / _settings.section_length), stretch, part))
 		if sec == null:
 			return Vector2i(-1, -1)
-		if sec.lod < 0:
+		var shown := _settings.section_lod_max if sec.merged else sec.lod
+		if shown < 0:
 			out.x = -1
 		elif out.x != -1:
-			out.x = maxi(out.x, sec.lod)
+			out.x = maxi(out.x, shown)
 		out.y = maxi(out.y, sec.want)
 	return out
 
@@ -193,24 +244,28 @@ func _select(pos: Vector3) -> void:
 	var seen := {}
 	var length := _settings.section_length
 	var grow := _settings.max_displacement() + 10.0
+	var group := maxi(_settings.far_merge, 1)
+	var block_keys := {}
 	for e in _world.network.edges_near(box):
 		var edge: TunnelEdge = e
 		if edge.sweeps.is_empty():
 			continue
 		for stretch in edge.sweeps.size():
 			var iv := edge.sweeps[stretch]
-			for k in range(floori(iv.x / length), floori((iv.y - 0.01) / length) + 1):
+			var k_first := floori(iv.x / length)
+			var k_last := floori((iv.y - 0.01) / length)
+			for k in range(k_first, k_last + 1):
 				var s0 := maxf(iv.x, float(k) * length)
 				var s1 := minf(iv.y, float(k + 1) * length)
 				if s1 - s0 < 1.0:
 					continue
-				# Rough box of the whole piece, to skip far ones before working out the parts.
 				var missing := false
 				for part in TunnelSectionMesher.PART_COUNT:
-					if not _sections.has(Vector3i(edge.id, k, stretch * TunnelSectionMesher.PART_COUNT + part)):
+					if not _sections.has(_part_key(edge, k, stretch, part)):
 						missing = true
 						break
 				if missing:
+					# Rough box of the whole piece, to skip far ones before working out the parts.
 					var a := edge.point_at(s0)
 					var b := edge.point_at(s1)
 					var m := edge.point_at((s0 + s1) * 0.5)
@@ -224,7 +279,7 @@ func _select(pos: Vector3) -> void:
 					var first := stretch == 0
 					var last := stretch == edge.sweeps.size() - 1
 					for part in TunnelSectionMesher.PART_COUNT:
-						var pkey := Vector3i(edge.id, k, stretch * TunnelSectionMesher.PART_COUNT + part)
+						var pkey := _part_key(edge, k, stretch, part)
 						if _sections.has(pkey):
 							continue
 						var ps := _Section.new()
@@ -234,34 +289,146 @@ func _select(pos: Vector3) -> void:
 						ps.s1 = s1
 						ps.part = part
 						# A stretch end meets the cave field (rib over the seam), or is the
-						# closed end of the tunnel (end wall). Both go with the ceiling part.
+						# closed end of the tunnel (end wall, unless a scene replaces it). Both
+						# go with the ceiling part.
 						if part == TunnelSectionMesher.PART_ROOF:
 							if at_start:
-								ps.ends |= 1 if (not first or edge.field_at_start) else 4
+								if not first or edge.field_at_start:
+									ps.ends |= 1
+								elif _caps:
+									ps.ends |= 4
 							if at_end:
-								ps.ends |= 2 if (not last or edge.field_at_end) else 8
+								if not last or edge.field_at_end:
+									ps.ends |= 2
+								elif _caps:
+									ps.ends |= 8
 						ps.box = boxes[part]
 						_sections[ps.key] = ps
 				for part in TunnelSectionMesher.PART_COUNT:
-					var key := Vector3i(edge.id, k, stretch * TunnelSectionMesher.PART_COUNT + part)
+					var key := _part_key(edge, k, stretch, part)
 					var sec: _Section = _sections[key]
 					sec.gap = _gap(sec.box, pos)
 					if sec.gap > view * 1.05:
 						continue
 					sec.want = _lod_for(sec.gap, sec.lod)
 					seen[key] = true
-	# Drop sections out of range.
+				if group > 1:
+					var bi := floori(float(k - k_first) / float(group))
+					block_keys[Vector3i(edge.id, -1 - bi, stretch)] = [edge, stretch, k_first + bi * group, mini(k_first + bi * group + group - 1, k_last)]
+	# Drop parts out of range.
 	for key: Vector3i in _sections.keys():
 		if not seen.has(key) and not _running.has(key):
 			var sec: _Section = _sections[key]
 			if sec.node != null:
+				_vertices -= int(sec.node.get_meta("vertices", 0))
 				sec.node.queue_free()
 			_sections.erase(key)
+	_update_blocks(block_keys)
 	_queue.clear()
 	for key: Vector3i in _sections:
 		var sec: _Section = _sections[key]
-		if sec.lod != sec.want and not _running.has(key):
+		if not sec.merged and sec.lod != sec.want and not _running.has(key):
 			_queue.append(key)
+	for key: Vector3i in _blocks:
+		var bl: _Block = _blocks[key]
+		if bl.wanted and bl.dirty and not _running.has(key):
+			_queue.append(key)
+
+
+## Works out which blocks are wanted: all their pieces in range with every part wanted at the
+## coarsest level. Parts of a built, wanted block are merged (their own meshes freed); a block
+## that is no longer wanted hands back to its parts (see _retire_blocks).
+func _update_blocks(block_keys: Dictionary) -> void:
+	var top := _settings.section_lod_max
+	for key: Vector3i in block_keys:
+		var info: Array = block_keys[key]
+		var bl: _Block = _blocks.get(key)
+		if bl == null:
+			bl = _Block.new()
+			bl.key = key
+			bl.edge = info[0]
+			bl.stretch = info[1]
+			bl.k0 = info[2]
+			bl.k1 = info[3]
+			_blocks[key] = bl
+		var wanted := true
+		var gap := INF
+		for k in range(bl.k0, bl.k1 + 1):
+			for part in TunnelSectionMesher.PART_COUNT:
+				var sec: _Section = _sections.get(_part_key(bl.edge, k, bl.stretch, part))
+				if sec == null or sec.want != top:
+					wanted = false
+				elif sec != null:
+					gap = minf(gap, sec.gap)
+		bl.wanted = wanted
+		bl.gap = gap
+		for k in range(bl.k0, bl.k1 + 1):
+			for part in TunnelSectionMesher.PART_COUNT:
+				var sec: _Section = _sections.get(_part_key(bl.edge, k, bl.stretch, part))
+				if sec == null:
+					continue
+				if wanted and bl.node != null and not bl.dirty:
+					_merge_part(sec)
+				elif not wanted and sec.merged:
+					sec.merged = false
+					sec.lod = -1
+	for key: Vector3i in _blocks.keys():
+		var bl: _Block = _blocks[key]
+		if not block_keys.has(key) and not _running.has(key):
+			bl.wanted = false
+			if bl.node != null:
+				_vertices -= int(bl.node.get_meta("vertices", 0))
+				bl.node.queue_free()
+			_blocks.erase(key)
+	_retire_blocks()
+
+
+## A part drawn by its block: its own mesh goes.
+func _merge_part(sec: _Section) -> void:
+	sec.merged = true
+	if sec.node != null:
+		_vertices -= int(sec.node.get_meta("vertices", 0))
+		sec.node.queue_free()
+		sec.node = null
+	sec.lod = -1
+
+
+## Blocks no longer wanted stay on screen until all their parts are built again, then the
+## parts show and the block goes.
+func _retire_blocks() -> void:
+	for key: Vector3i in _blocks:
+		var bl: _Block = _blocks[key]
+		if bl.wanted or bl.node == null:
+			continue
+		var ready := true
+		for k in range(bl.k0, bl.k1 + 1):
+			for part in TunnelSectionMesher.PART_COUNT:
+				var sec: _Section = _sections.get(_part_key(bl.edge, k, bl.stretch, part))
+				if sec != null and (sec.lod < 0 or sec.node == null):
+					ready = false
+		if not ready:
+			continue
+		for k in range(bl.k0, bl.k1 + 1):
+			for part in TunnelSectionMesher.PART_COUNT:
+				var sec: _Section = _sections.get(_part_key(bl.edge, k, bl.stretch, part))
+				if sec != null and sec.node != null:
+					sec.node.visible = true
+		_vertices -= int(bl.node.get_meta("vertices", 0))
+		bl.node.queue_free()
+		bl.node = null
+		bl.dirty = true
+
+
+## The block drawing this part's piece, if any.
+func _block_of(sec: _Section) -> _Block:
+	var group := maxi(_settings.far_merge, 1)
+	if group <= 1:
+		return null
+	var stretch := sec.key.z / TunnelSectionMesher.PART_COUNT
+	var iv := sec.edge.sweeps[stretch]
+	var k_first := floori(iv.x / _settings.section_length)
+	var bi := floori(float(sec.key.y - k_first) / float(group))
+	return _blocks.get(Vector3i(sec.edge.id, -1 - bi, stretch))
 
 
 static func _gap(box: AABB, pos: Vector3) -> float:
@@ -274,6 +441,11 @@ func _sort(pos: Vector3, view_dir: Vector3) -> void:
 	_sorted_dir = view_dir
 	var urgency := {}
 	for key: Vector3i in _queue:
+		if key.y < 0:
+			# A block: after everything else, nearest first.
+			var bl: _Block = _blocks.get(key)
+			urgency[key] = -(3.0e6 + (bl.gap if bl != null else 0.0))
+			continue
 		var sec: _Section = _sections[key]
 		var to := sec.box.get_center() - pos
 		var facing := 1.0
@@ -299,17 +471,65 @@ func _start_jobs() -> void:
 		if _world.use_threads and _running.size() >= limit:
 			break
 		var key: Vector3i = _queue.pop_back()
-		var sec: _Section = _sections.get(key)
-		if sec == null or sec.lod == sec.want:
-			continue
-		var lod := sec.want
+		var task: Callable
+		if key.y < 0:
+			var bl: _Block = _blocks.get(key)
+			if bl == null or not bl.wanted or not bl.dirty:
+				continue
+			bl.dirty = false
+			task = _build_block.bind(key, bl.edge, _block_pieces(bl), _shafts)
+		else:
+			var sec: _Section = _sections.get(key)
+			if sec == null or sec.merged or sec.lod == sec.want:
+				continue
+			task = _build.bind(key, sec.edge, sec.s0, sec.s1, sec.want, _shafts, sec.ends, sec.part)
 		if _world.use_threads:
-			_running[key] = WorkerThreadPool.add_task(_build.bind(key, sec.edge, sec.s0, sec.s1, lod, _shafts, sec.ends, sec.part), false, "Tunnel section")
+			_running[key] = WorkerThreadPool.add_task(task, false, "Tunnel section")
 		else:
 			_running[key] = -1
-			_build(key, sec.edge, sec.s0, sec.s1, lod, _shafts, sec.ends, sec.part)
+			task.call()
 			if float(Time.get_ticks_usec() - start) > _world.main_thread_budget_ms * 1000.0:
 				break
+
+
+## Every part of a block's pieces: [s0, s1, ends, part] each.
+func _block_pieces(bl: _Block) -> Array:
+	var out: Array = []
+	for k in range(bl.k0, bl.k1 + 1):
+		for part in TunnelSectionMesher.PART_COUNT:
+			var sec: _Section = _sections.get(_part_key(bl.edge, k, bl.stretch, part))
+			if sec != null:
+				out.append([sec.s0, sec.s1, sec.ends, part])
+	return out
+
+
+## Mesh surfaces from a section build, by role: 0 floor, 1 roof, 2 rib, 3 end wall.
+static func _role_arrays(res: Dictionary) -> Array:
+	var out: Array = [[], [], [], []]
+	if res.is_empty():
+		return out
+	out[0] = res.floor
+	out[1] = res.roof
+	out[2] = res.rib if res.rib != null else []
+	out[3] = res.cap if res.cap != null else []
+	return out
+
+
+func _mesh_from_roles(by_role: Array) -> Array:
+	var mesh := ArrayMesh.new()
+	var roles := PackedInt32Array()
+	var vertices := 0
+	for role in 4:
+		var arrays: Array = by_role[role]
+		if arrays.is_empty():
+			continue
+		var flags := 0 if role == 2 else TunnelSectionMesher.CUSTOM_FLAGS
+		mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays, [], {}, flags)
+		roles.append(role)
+		vertices += (arrays[Mesh.ARRAY_VERTEX] as PackedVector3Array).size()
+	if roles.is_empty():
+		return [null, roles, 0]
+	return [mesh, roles, vertices]
 
 
 func _build(key: Vector3i, edge: TunnelEdge, s0: float, s1: float, lod: int, shafts: PackedVector4Array, ends: int, part: int) -> void:
@@ -317,37 +537,114 @@ func _build(key: Vector3i, edge: TunnelEdge, s0: float, s1: float, lod: int, sha
 		return
 	var t0 := Time.get_ticks_usec()
 	var res := TunnelSectionMesher.build(edge, _settings, s0, s1, lod, shafts, (ends & 1) != 0, (ends & 2) != 0, (ends & 4) != 0, (ends & 8) != 0, part)
-	var mesh: ArrayMesh = null
-	# Which material each surface takes: 0 floor, 1 roof, 2 rib.
-	var roles := PackedInt32Array()
-	if not res.is_empty():
-		mesh = ArrayMesh.new()
-		var floor_arrays: Array = res.floor
-		var roof_arrays: Array = res.roof
-		if not floor_arrays.is_empty():
-			mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, floor_arrays, [], {}, TunnelSectionMesher.CUSTOM_FLAGS)
-			roles.append(0)
-		if not roof_arrays.is_empty():
-			mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, roof_arrays, [], {}, TunnelSectionMesher.CUSTOM_FLAGS)
-			roles.append(1)
-		if res.cap != null:
-			mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, res.cap, [], {}, TunnelSectionMesher.CUSTOM_FLAGS)
-			roles.append(1)
-		if res.rib != null:
-			mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, res.rib)
-			roles.append(2)
-	var out := {"key": key, "lod": lod, "mesh": mesh, "roles": roles, "origin": res.get("origin", Vector3.ZERO),
-		"ms": float(Time.get_ticks_usec() - t0) / 1000.0, "vertices": res.get("vertices", 0)}
+	var made := _mesh_from_roles(_role_arrays(res))
+	var out := {"key": key, "lod": lod, "mesh": made[0], "roles": made[1], "origin": res.get("origin", Vector3.ZERO),
+		"ms": float(Time.get_ticks_usec() - t0) / 1000.0, "vertices": made[2]}
 	_mutex.lock()
 	_results.append(out)
 	_mutex.unlock()
 
 
+## A block: every part of its pieces at the coarsest level, merged by role into one mesh.
+func _build_block(key: Vector3i, edge: TunnelEdge, pieces: Array, shafts: PackedVector4Array) -> void:
+	if _closing:
+		return
+	var t0 := Time.get_ticks_usec()
+	var lod := _settings.section_lod_max
+	var origin := Vector3.ZERO
+	var have_origin := false
+	var merged: Array = [[], [], [], []]
+	for pc: Array in pieces:
+		var ends: int = pc[2]
+		var res := TunnelSectionMesher.build(edge, _settings, pc[0], pc[1], lod, shafts, (ends & 1) != 0, (ends & 2) != 0, (ends & 4) != 0, (ends & 8) != 0, pc[3])
+		if res.is_empty():
+			continue
+		var res_origin: Vector3 = res.origin
+		if not have_origin:
+			origin = res_origin
+			have_origin = true
+		var by_role := _role_arrays(res)
+		for role in 4:
+			var src: Array = by_role[role]
+			if not src.is_empty():
+				merged[role] = _append_arrays(merged[role], src, res_origin - origin)
+	var made := _mesh_from_roles(merged)
+	var out := {"key": key, "lod": lod, "mesh": made[0], "roles": made[1], "origin": origin,
+		"ms": float(Time.get_ticks_usec() - t0) / 1000.0, "vertices": made[2]}
+	_mutex.lock()
+	_results.append(out)
+	_mutex.unlock()
+
+
+## dst + src (src's vertices moved by `offset`), for the channels src has.
+static func _append_arrays(dst: Array, src: Array, offset: Vector3) -> Array:
+	if dst.is_empty():
+		dst = []
+		dst.resize(Mesh.ARRAY_MAX)
+	var base := 0
+	if dst[Mesh.ARRAY_VERTEX] != null:
+		base = (dst[Mesh.ARRAY_VERTEX] as PackedVector3Array).size()
+	var sv: PackedVector3Array = src[Mesh.ARRAY_VERTEX]
+	var moved := PackedVector3Array()
+	moved.resize(sv.size())
+	for i in sv.size():
+		moved[i] = sv[i] + offset
+	var dv: PackedVector3Array = dst[Mesh.ARRAY_VERTEX] if dst[Mesh.ARRAY_VERTEX] != null else PackedVector3Array()
+	dv.append_array(moved)
+	dst[Mesh.ARRAY_VERTEX] = dv
+	for ch: int in [Mesh.ARRAY_NORMAL]:
+		var dn: PackedVector3Array = dst[ch] if dst[ch] != null else PackedVector3Array()
+		dn.append_array(src[ch] as PackedVector3Array)
+		dst[ch] = dn
+	if src[Mesh.ARRAY_COLOR] != null:
+		var dc: PackedColorArray = dst[Mesh.ARRAY_COLOR] if dst[Mesh.ARRAY_COLOR] != null else PackedColorArray()
+		dc.append_array(src[Mesh.ARRAY_COLOR] as PackedColorArray)
+		dst[Mesh.ARRAY_COLOR] = dc
+	for ch: int in [Mesh.ARRAY_TEX_UV, Mesh.ARRAY_TEX_UV2]:
+		if src[ch] != null:
+			var du: PackedVector2Array = dst[ch] if dst[ch] != null else PackedVector2Array()
+			du.append_array(src[ch] as PackedVector2Array)
+			dst[ch] = du
+	for ch: int in [Mesh.ARRAY_CUSTOM0, Mesh.ARRAY_CUSTOM1]:
+		if src[ch] != null:
+			var dcu: PackedFloat32Array = dst[ch] if dst[ch] != null else PackedFloat32Array()
+			dcu.append_array(src[ch] as PackedFloat32Array)
+			dst[ch] = dcu
+	var si: PackedInt32Array = src[Mesh.ARRAY_INDEX]
+	var di: PackedInt32Array = dst[Mesh.ARRAY_INDEX] if dst[Mesh.ARRAY_INDEX] != null else PackedInt32Array()
+	var start := di.size()
+	di.append_array(si)
+	for i in range(start, di.size()):
+		di[i] += base
+	dst[Mesh.ARRAY_INDEX] = di
+	return dst
+
+
+func _material_for(role: int) -> Material:
+	match role:
+		0: return _floor_mat
+		1: return _roof_mat
+		2: return _rib_mat
+	return _end_mat
+
+
+func _new_node(name_: String) -> MeshInstance3D:
+	var node := MeshInstance3D.new()
+	node.name = name_
+	node.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_DOUBLE_SIDED if _world.rock_shadows else GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	add_child(node)
+	return node
+
+
+## Adds finished meshes, at most TunnelWorld.sections_per_frame a frame (the rest wait).
 func _collect() -> void:
 	_mutex.lock()
-	var ready := _results.duplicate()
-	_results.clear()
+	var cap := maxi(_world.sections_per_frame, 1)
+	var ready: Array = _results.slice(0, cap)
+	_results = _results.slice(cap)
 	_mutex.unlock()
+	if ready.is_empty():
+		return
 	for r: Dictionary in ready:
 		var key: Vector3i = r.key
 		var id: int = _running.get(key, -1)
@@ -357,19 +654,19 @@ func _collect() -> void:
 		_built += 1
 		_build_ms += r.ms
 		_ms_max = maxf(_ms_max, r.ms)
-		var sec: _Section = _sections.get(key)
-		if sec == null:
-			continue
 		var mesh: ArrayMesh = r.mesh
 		if mesh != null:
 			var roles: PackedInt32Array = r.roles
 			for i in roles.size():
-				mesh.surface_set_material(i, [_floor_mat, _roof_mat, _rib_mat][roles[i]])
+				mesh.surface_set_material(i, _material_for(roles[i]))
+		if key.y < 0:
+			_collect_block(key, r, mesh)
+			continue
+		var sec: _Section = _sections.get(key)
+		if sec == null or sec.merged:
+			continue
 		if sec.node == null:
-			sec.node = MeshInstance3D.new()
-			sec.node.name = "Section_%d_%d_%d" % [key.x, key.y, key.z]
-			sec.node.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_DOUBLE_SIDED if _world.rock_shadows else GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
-			add_child(sec.node)
+			sec.node = _new_node("Section_%d_%d_%d" % [key.x, key.y, key.z])
 		else:
 			_vertices -= int(sec.node.get_meta("vertices", 0))
 			for child in sec.node.get_children():
@@ -378,6 +675,9 @@ func _collect() -> void:
 		sec.node.position = r.origin
 		sec.node.set_meta("vertices", r.vertices)
 		_vertices += int(r.vertices)
+		# Its block is still on screen while the rest of its parts are rebuilt: stay hidden.
+		var bl := _block_of(sec)
+		sec.node.visible = bl == null or bl.node == null
 		if _world.debug_lods:
 			sec.node.set_instance_shader_parameter("debug_lod", float(r.lod))
 		var lod: int = r.lod
@@ -390,6 +690,32 @@ func _collect() -> void:
 			sec.node.add_child(body)
 		if sec.lod != sec.want and not _queue.has(key):
 			_queue.append(key)
+	_retire_blocks()
+
+
+func _collect_block(key: Vector3i, r: Dictionary, mesh: ArrayMesh) -> void:
+	var bl: _Block = _blocks.get(key)
+	if bl == null:
+		return
+	if not bl.wanted:
+		bl.dirty = true
+		return
+	if bl.node == null:
+		bl.node = _new_node("Block_%d_%d_%d" % [key.x, -1 - key.y, key.z])
+	else:
+		_vertices -= int(bl.node.get_meta("vertices", 0))
+	bl.node.mesh = mesh
+	bl.node.position = r.origin
+	bl.node.visible = true
+	bl.node.set_meta("vertices", r.vertices)
+	_vertices += int(r.vertices)
+	if _world.debug_lods:
+		bl.node.set_instance_shader_parameter("debug_lod", float(r.lod))
+	for k in range(bl.k0, bl.k1 + 1):
+		for part in TunnelSectionMesher.PART_COUNT:
+			var sec: _Section = _sections.get(_part_key(bl.edge, k, bl.stretch, part))
+			if sec != null:
+				_merge_part(sec)
 
 
 ## The terraced profile at a network-local point if it lies in a section's stretch:

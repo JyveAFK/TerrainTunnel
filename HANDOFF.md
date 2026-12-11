@@ -48,9 +48,9 @@ The owner's decisions (December 2026):
 | `addons/mega_tunnel/tunnel_settings.gd` | `TunnelSettings`: every number, hashing, the rock noises (thread-safe after `prepare()`). |
 | `addons/mega_tunnel/tunnel_network.gd` | `TunnelNetwork`: makes the one tunnel (path, radius, biome zones, terraced stretch) from the settings and the entrance. Main thread. |
 | `addons/mega_tunnel/tunnel_edge.gd` | `TunnelEdge`: the tunnel's baked data; immutable after `finish()`. |
-| `addons/mega_tunnel/tunnel_profile.gd` | `TunnelProfile`: the terraced cross-section at one point of an edge (shelves, risers, ramps, roads, roof arch) and queries on it. |
-| `addons/mega_tunnel/tunnel_section_mesher.gd` | `TunnelSectionMesher`: one part of a section piece (strips per shelf/riser/channel/roof, shaft holes), ribs and end walls. |
-| `addons/mega_tunnel/tunnel_sections.gd` | `TunnelSections`: section selection, LOD, threaded builds, collision. |
+| `addons/mega_tunnel/tunnel_profile.gd` | `TunnelProfile`: the terraced cross-section at one point of an edge (shelves, risers, ramps, roads, roof arch) and queries on it, and the UV unwrap's arc-length tables (`floor_arc`, `roof_arc`). |
+| `addons/mega_tunnel/tunnel_section_mesher.gd` | `TunnelSectionMesher`: one part of a section piece (strips per shelf/riser/channel/roof, shaft holes), ribs and end walls; UV unwrap, CUSTOM1 = across, normals from ghost rings one step past each end (no seams at joins). |
+| `addons/mega_tunnel/tunnel_sections.gd` | `TunnelSections`: section selection, LOD, threaded builds, collision; far blocks (`far_merge` coarsest pieces merged into one mesh per material); at most `sections_per_frame` meshes added a frame. |
 | `addons/mega_tunnel/tunnel_shaft.gd` | `TunnelShaft`: hand-placed skylight node. |
 | `addons/mega_tunnel/tunnel_field.gd` | `TunnelField`: the SDF, used only round an entrance mouth; one per job. |
 | `addons/mega_tunnel/tunnel_mesher.gd` | `TunnelMesher`: surface nets for one chunk. |
@@ -139,10 +139,14 @@ rates:
 
 - All scripts compile (`tools/check_scripts.gd`).
 - `tools/bench_field.gd` (single tunnel, extra large): a whole 64 m piece at full detail
-  83 ms (all five parts), 2 ms at the coarsest level; small: 33 ms and 0.8 ms.
-- `tools/stream_test.gd` (2 worker threads), single extra-large tunnel: first load 6.9 s
-  (29 s with the old network; sections drawn out to 8 km), flight at 60 m/s worst frame
-  25 ms, 100% detail near the camera. The owner's machine on the old network (PR 4): 16.4 s, 96%.
+  83 ms (all five parts; 71 ms before the UV unwrap and seam fix, same run), 4 ms at the
+  coarsest level.
+- `tools/stream_test.gd` (2 worker threads), single extra-large tunnel: first load 8.0 s
+  (6.9 s before far blocks and the per-frame cap, same run), flight at 60 m/s worst frame
+  22.8 ms (21.6 ms before), 99% detail near the camera; 742 parts on screen drawn as 235
+  meshes (far blocks). Headless has no GPU, so the draw-call saving doesn't show here.
+- End wall scene and entrance gate scene: placed at the right spots with +Z out of the
+  tunnel, `fit_tunnel` called with the tunnel's size (scratch headless test).
 - Renders checked by eye (lavapipe): strata walls, river, town with lit windows, trees, LOD layout
   (`--lods`), every biome (farmland, pools, park, industrial, bare rock, residential) and a junction.
 - Entrance on a real FloatingIsland (both addons in one scratch project, headless): the entrance
@@ -152,6 +156,9 @@ Not checked: real frame rates on a GPU; the Compatibility renderer; collision in
 FloatingIslands cutout edit in that repo (not made: README explains the three lines).
 
 ## Known issues
+
+- An end-wall scene must cover the whole oval itself; with `end_wall_scene` set there is no
+  generated wall behind it.
 
 - Volumetric fog: keep `volumetric_fog_length` short (demo: 400 m). At 1200 m its depth slices
   showed as nested rings on far walls. Depth fog covers the distance.
