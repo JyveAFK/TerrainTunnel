@@ -1,7 +1,7 @@
 extends SceneTree
 ## Headless streaming test: starts the demo at its start point, waits for the first build,
 ## then flies along the tunnel and reports chunk counts, build times and props.
-## godot --headless --path . -s tools/stream_test.gd -- [--speed=60] [--seconds=20] [--nothreads] [--noprops]
+## godot --headless --path . -s tools/stream_test.gd -- [--speed=60] [--seconds=20] [--lod_distance=1.8] [--view_distance=4000] [--nothreads] [--noprops]
 ## Send the printed lines back if asked.
 
 func _init() -> void:
@@ -22,6 +22,8 @@ func _run() -> void:
 	var world: TunnelWorld = scene.get_node("TunnelWorld")
 	if OS.get_cmdline_user_args().has("--nothreads"):
 		world.use_threads = false
+	world.lod_distance = _arg("lod_distance", world.lod_distance)
+	world.view_distance = _arg("view_distance", world.view_distance)
 	if OS.get_cmdline_user_args().has("--noprops"):
 		world.props = false
 	root.add_child(scene)
@@ -54,11 +56,18 @@ func _run() -> void:
 	var time := 0.0
 	worst = 0.0
 	var holes := 0
+	var lag_sum := 0.0
+	var lag_n := 0
+	var lag_ok := 0
 	frames = 0
 	var start_built := world.get_built_count()
 	var t1 := Time.get_ticks_msec()
+	var last_us := Time.get_ticks_usec()
 	while time < seconds:
-		var dt := 1.0 / 60.0
+		# Real time, so the speed means the same on every machine.
+		var now_us := Time.get_ticks_usec()
+		var dt := minf(float(now_us - last_us) / 1.0e6, 0.1)
+		last_us = now_us
 		at = clampf(at + dir * speed * dt, 0.0, edge.length)
 		var p := edge.point_at(at)
 		p.y = edge.floor_height_at(at) + 40.0
@@ -72,8 +81,21 @@ func _run() -> void:
 		time += dt
 		if world.get_chunk_count() == 0:
 			holes += 1
+		if frames % 30 == 0:
+			# Detail under the camera and 150 m ahead, on the floor: wanted minus shown.
+			for ahead_m: float in [0.0, 150.0]:
+				var q := edge.point_at(clampf(at + dir * ahead_m, 0.0, edge.length))
+				q.y = edge.floor_height_at(clampf(at + dir * ahead_m, 0.0, edge.length)) + 1.0
+				var l := world.lod_at(q)
+				if l.y >= 0:
+					lag_sum += float(l.y - maxi(l.x, 0)) if l.x >= 0 else float(l.y + 1)
+					lag_n += 1
+					if l.x == l.y:
+						lag_ok += 1
 	var wall := float(Time.get_ticks_msec() - t1) / 1000.0
 	print("[stream_test] flew %.0f m at %.0f m/s: %d frames in %.1f s (%.0f fps here), worst frame %.1f ms, chunks built %d, on screen %d, waiting %d, props %d, empty frames %d" % [
 		speed * seconds, speed, frames, wall, float(frames) / wall, worst, world.get_built_count() - start_built, world.get_chunk_count(), world.get_pending_count(), world.get_prop_count(), holes])
+	print("[stream_test] detail near camera: %d%% of samples at full detail, %.2f levels short on average" % [
+		roundi(100.0 * float(lag_ok) / maxf(float(lag_n), 1.0)), lag_sum / maxf(float(lag_n), 1.0)])
 	print("[stream_test] stats ", world.get_stats())
 	quit()

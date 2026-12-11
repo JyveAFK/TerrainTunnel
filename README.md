@@ -76,8 +76,11 @@ Modelled on NoiseTerrain's cell streaming, in 3D:
   `lod_distance`, out to `view_distance`.
 - Only chunks the cave surface passes through are made (tested at the chunk's centre, cached).
 - Chunks are built on worker threads (`max_jobs`, 0 = CPU threads - 2, 1 to 6) and added a few a
-  frame (`chunks_per_frame`). Big chunks go first as a safety net, then by distance with the
-  view direction counted in. `use_threads` off builds on the main thread within
+  frame (`chunks_per_frame`). Holes go first, then chunks that can replace the one on screen
+  straight away, by distance with the view direction counted in. A coarse chunk refines one
+  level at a time (its eight children), so detail follows a moving camera. Above
+  `full_detail_speed` (30 m/s) the finest level is skipped, one more per doubling of speed.
+  `use_threads` off builds on the main thread within
   `main_thread_budget_ms`.
 - An old chunk stays on screen until every wanted chunk overlapping it is built, then they swap
   in the same frame: no holes, no double draws. Chunks nobody wants any more are freed, except

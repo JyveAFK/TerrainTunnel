@@ -38,6 +38,10 @@ signal progress(done: int, total: int)
 @export var reselect_distance: float = 20.0
 ## Built chunks kept hidden after they stop being wanted, in case you come back.
 @export var keep_chunks: int = 300
+## Above this speed (m/s) the finest level is skipped, and one more level for each doubling,
+## as nobody sees 2 m detail flash past and it can't be built fast enough anyway.
+## 0 = always full detail.
+@export var full_detail_speed: float = 30.0
 
 @export_group("Look")
 ## Rock material. Empty = the built-in layered strata shader (shaders/tunnel_rock.gdshader).
@@ -73,6 +77,7 @@ var network: TunnelNetwork
 var _chunks := {}          # key -> MeshInstance3D (or null when the chunk has no surface)
 var _shown := {}           # key -> true (on screen)
 var _desired := {}         # key -> true
+var _stepping := {}        # key -> true: in-between chunks for refining one level at a time
 var _queue: Array = []     # keys waiting to be built
 var _running := {}         # key -> task id (-1 without threads)
 var _results: Array = []
@@ -89,6 +94,10 @@ var _water_mat: Material
 var _water: TunnelWater
 var _props: TunnelProps
 var _built_count := 0
+var _finest := -1           # finest level wanted now (max_lod, less when moving fast)
+var _speed := 0.0
+var _last_pos := Vector3(INF, INF, INF)
+var _built_per_lod: Array[int] = [0, 0, 0, 0, 0, 0, 0, 0]
 var _batch_total := 0
 var _batch_done := 0
 var _build_ms_total := 0.0
@@ -310,6 +319,19 @@ func _process(_delta: float) -> void:
 		_candidate_grads.clear()
 		_candidate_rev = network.revision
 		_select_at = Vector3(INF, INF, INF)
+	if _last_pos.x != INF and _delta > 0.0:
+		var v := pos.distance_to(_last_pos) / _delta
+		_speed = lerpf(_speed, v, clampf(_delta * 2.0, 0.0, 1.0)) if v < _speed else lerpf(_speed, v, clampf(_delta * 8.0, 0.0, 1.0))
+	_last_pos = pos
+	var finest := max_lod
+	if full_detail_speed > 0.0 and _speed > full_detail_speed:
+		finest = maxi(max_lod - ceili(log(_speed / full_detail_speed) / log(2.0)), 0)
+		# Hysteresis: only come back up once clearly slower.
+		if _finest >= 0 and finest > _finest and _speed > full_detail_speed * float(1 << (max_lod - finest)) * 0.8:
+			finest = _finest
+	if finest != _finest:
+		_finest = finest
+		_select_at = Vector3(INF, INF, INF)
 	if _select_at.x == INF or pos.distance_to(_select_at) > reselect_distance:
 		network.ensure(pos, view_distance)
 		_select(pos)
@@ -344,6 +366,22 @@ var _select_evals := 0
 
 
 ## Numbers for tools and the HUD.
+## Level of detail on screen and wanted at a local position: Vector2i(shown, wanted),
+## -1 where nothing covers it. For the stream test.
+func lod_at(local_pos: Vector3) -> Vector2i:
+	var r := Vector2i(-1, -1)
+	var k := Vector4i(max_lod, floori(local_pos.x / _chunk_size(max_lod)), floori(local_pos.y / _chunk_size(max_lod)), floori(local_pos.z / _chunk_size(max_lod)))
+	while true:
+		if r.x < 0 and _shown.has(k):
+			r.x = k.x
+		if r.y < 0 and _desired.has(k):
+			r.y = k.x
+		if k.x == 0:
+			break
+		k = _parent(k)
+	return r
+
+
 func get_stats() -> Dictionary:
 	var per_lod := []
 	per_lod.resize(max_lod + 1)
@@ -351,11 +389,21 @@ func get_stats() -> Dictionary:
 	var empty := []
 	empty.resize(max_lod + 1)
 	empty.fill(0)
-	for key in _shown:
+	var wanted: Array = []
+	wanted.resize(max_lod + 1)
+	wanted.fill(0)
+	var wanted_built: Array = []
+	wanted_built.resize(max_lod + 1)
+	wanted_built.fill(0)
+	for key: Vector4i in _shown:
 		per_lod[key.x] += 1
 		if _chunks.get(key) == null:
 			empty[key.x] += 1
-	return {"shown_per_lod": per_lod, "empty_shown": empty, "select_ms": _select_ms, "select_ms_max": _select_ms_max,
+	for key: Vector4i in _desired:
+		wanted[key.x] += 1
+		if _chunks.has(key):
+			wanted_built[key.x] += 1
+	return {"finest_now": _finest, "speed": snappedf(_speed, 0.1), "shown_per_lod": per_lod, "empty_shown": empty, "wanted_per_lod": wanted, "wanted_built_per_lod": wanted_built, "built_per_lod": _built_per_lod.slice(0, max_lod + 1), "select_ms": _select_ms, "select_ms_max": _select_ms_max,
 		"select_evals": _select_evals, "candidates_cached": _candidates.size(), "kept": _chunks.size() - _shown.size(),
 		"water_tiles": _water.get_tile_count() if _water != null else 0, "prop_tiles": _props.get_tile_count() if _props != null else 0}
 
@@ -375,33 +423,54 @@ func _select(pos: Vector3) -> void:
 	_desired = wanted
 	_queue.clear()
 	var urgency: Dictionary = {}
+	var shown_below: Dictionary = {}
+	for s: Vector4i in _shown:
+		var k := s
+		while k.x > 0:
+			k = _parent(k)
+			shown_below[k] = true
 	for key: Vector4i in _desired:
 		if not _chunks.has(key) and not _running.has(key):
 			_queue.append(key)
-			urgency[key] = _urgency(key, pos)
+			urgency[key] = _urgency(key, pos, _tier(key, shown_below))
 	# Least urgent first: _start_jobs pops from the back.
 	_queue.sort_custom(func(a: Vector4i, b: Vector4i) -> bool: return urgency[a] < urgency[b])
 	_batch_total = _queue.size()
 	_batch_done = 0
+	_stepping.clear()
 	_resolve()
 	_select_ms = float(Time.get_ticks_usec() - t0) / 1000.0
 	_select_ms_max = maxf(_select_ms_max, _select_ms)
 
 
 ## Higher is more urgent. The queue sorts ascending and pops from the back.
-func _urgency(key: Vector4i, pos: Vector3) -> float:
+## Sorted by tier (see _tier), then by distance in metres.
+func _urgency(key: Vector4i, pos: Vector3, tier: int) -> float:
 	var box := _chunk_box(key)
-	var size := box.size.x
 	var c := box.get_center()
-	var d := maxf(pos.distance_to(c) - size * 0.866, 0.0) / size
-	var to := (c - pos)
+	var to := c - pos
+	var gap := (to.abs() - box.size * 0.5).max(Vector3.ZERO).length()
 	var facing := 1.0
-	if to.length() > size:
+	if to.length() > box.size.x * 0.5:
 		facing = lerpf(3.0, 1.0 / 3.0, to.normalized().dot(_last_view_dir) * 0.5 + 0.5)
-	var score := d * facing
-	if key.x <= 1:
-		score -= 100.0 # Big chunks first: they are the safety net.
-	return -score
+	return -(gap * facing + float(tier) * 1.0e6)
+
+
+## 0: a hole (nothing on screen covers it). 1: it can show as soon as it and its siblings
+## are built (the chunk on screen is its parent). 2: it replaces smaller chunks. 3: it has
+## to wait for in-between levels first, so building it now is likely wasted on a moving
+## camera.
+func _tier(key: Vector4i, shown_below: Dictionary) -> int:
+	if shown_below.has(key):
+		return 2
+	if key.x > 0 and _shown.has(_parent(key)):
+		return 1
+	var k := key
+	while k.x > 0:
+		k = _parent(k)
+		if _shown.has(k):
+			return 3
+	return 0
 
 
 func _is_candidate(key: Vector4i, field: TunnelField) -> bool:
@@ -462,7 +531,7 @@ func _visit(key: Vector4i, pos: Vector3, field: TunnelField, wanted: Dictionary)
 		return
 	if not _is_candidate(key, field):
 		return
-	if key.x < max_lod and near < size * lod_distance:
+	if key.x < maxi(_finest, 0) and near < size * lod_distance:
 		var l := key.x + 1
 		var b := Vector3i(key.y, key.z, key.w) * 2
 		for c in 8:
@@ -539,6 +608,7 @@ func _collect() -> void:
 		_running.erase(key)
 		_batch_done += 1
 		_built_count += 1
+		_built_per_lod[mini(key.x, 7)] += 1
 		_build_ms_total += r.ms
 		if _chunks.has(key):
 			continue
@@ -554,7 +624,7 @@ func _collect() -> void:
 			if debug_lods:
 				node.set_instance_shader_parameter("debug_lod", float(key.x))
 			add_child(node)
-			if collision and key.x >= max_lod:
+			if collision and key.x >= mini(_finest, max_lod):
 				_add_collision(node)
 		_chunks[key] = node
 	_resolve()
@@ -584,7 +654,9 @@ func _resolve() -> void:
 			else:
 				below[k] = [d]
 	var hide: Array = []
-	for c in _shown.keys():
+	var show: Array = []
+	var need: Array = []
+	for c: Vector4i in _shown.keys():
 		if _desired.has(c):
 			continue
 		var over: Array = below.get(c, []).duplicate()
@@ -594,14 +666,47 @@ func _resolve() -> void:
 			if _desired.has(k):
 				over.append(k)
 		var ready := true
-		for o in over:
+		for o: Vector4i in over:
 			if not _chunks.has(o):
 				ready = false
 				break
 		if ready:
 			hide.append(c)
+			continue
+		if not below.has(c):
+			continue
+		# Too coarse, and the full set of finer chunks isn't built yet: step down one
+		# level, so detail keeps up with a moving camera instead of waiting for every
+		# chunk under this one.
+		var kids: Array[Vector4i] = []
+		var kids_ready := true
+		var b := Vector3i(c.y, c.z, c.w) * 2
+		for n in 8:
+			var kid := Vector4i(c.x + 1, b.x + (n & 1), b.y + ((n >> 1) & 1), b.z + ((n >> 2) & 1))
+			if not _desired.has(kid) and not below.has(kid):
+				continue # nothing to draw there
+			kids.append(kid)
+			if not _desired.has(kid):
+				_stepping[kid] = true
+			if not _chunks.has(kid):
+				kids_ready = false
+				if not _running.has(kid):
+					need.append(kid)
+		if kids_ready:
+			hide.append(c)
+			show.append_array(kids)
 	for c in hide:
 		_set_shown(c, false)
+	for c: Vector4i in show:
+		_set_shown(c, true)
+	# Queue missing in-between chunks as the most urgent (the queue pops from the back).
+	var pos := _select_at
+	need.sort_custom(func(a: Vector4i, b: Vector4i) -> bool: return _chunk_box(a).get_center().distance_squared_to(pos) > _chunk_box(b).get_center().distance_squared_to(pos))
+	for kid: Vector4i in need:
+		var at := _queue.find(kid)
+		if at >= 0:
+			_queue.remove_at(at)
+		_queue.push_back(kid)
 	# Shown chunks under each ancestor.
 	var shown_below := {}
 	for s in _shown:
@@ -640,7 +745,7 @@ func _set_shown(key: Vector4i, on: bool) -> void:
 func _trim() -> void:
 	var spare: Array = []
 	for key in _chunks:
-		if not _shown.has(key) and not _desired.has(key):
+		if not _shown.has(key) and not _desired.has(key) and not _stepping.has(key):
 			spare.append(key)
 	if spare.size() <= keep_chunks:
 		return
