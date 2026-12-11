@@ -120,8 +120,8 @@ FloatingIslands cutout edit in that repo (not made: README explains the three li
 
 ## Known issues
 
-- With fog on, far tunnel walls show faint nested rings at detail-level boundaries (not seen
-  with `--nofog`), being looked at.
+- Volumetric fog: keep `volumetric_fog_length` short (demo: 400 m). At 1200 m its depth slices
+  showed as nested rings on far walls. Depth fog covers the distance.
 - Far coarse chunks look smooth (64 m cells at level 0); raise `lod_distance` for more detail
   further away (more chunks).
 - Junction blends mix the field patterns of two tunnels in a smear where they meet.

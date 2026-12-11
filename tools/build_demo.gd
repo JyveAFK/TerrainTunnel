@@ -35,7 +35,9 @@ func _init() -> void:
 	env.volumetric_fog_enabled = true
 	env.volumetric_fog_density = 0.0012
 	env.volumetric_fog_albedo = Color(0.9, 0.85, 0.78)
-	env.volumetric_fog_length = 1200.0
+	# Long fog volumes spread the 64 depth slices tens of metres apart, which shows as
+	# nested rings on far walls. Depth fog covers the distance instead.
+	env.volumetric_fog_length = 400.0
 	env.volumetric_fog_detail_spread = 2.0
 	env.volumetric_fog_sky_affect = 0.0
 	env.ssao_enabled = true
