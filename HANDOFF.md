@@ -106,10 +106,12 @@ rates:
 - All scripts compile (`tools/check_scripts.gd`).
 - `tools/bench_field.gd`: about 5 us per field sample; a 128 m chunk at a wall about 60 ms on one
   thread.
-- `tools/stream_test.gd` (2 worker threads): first load of the demo view about 40 s, then a
-  flight at 60 m/s with frames mostly fast (worst about 100 to 130 ms when a new selection runs).
+- `tools/stream_test.gd` (2 worker threads): first load of the demo view about 35 s. The flight
+  now moves by real time and prints "detail near camera" (share of floor samples under and
+  150 m ahead of the camera at the wanted level). 60 m/s: 85% (11% before the streaming
+  rework); 20 m/s: 78%.
 - Renders checked by eye (lavapipe): strata walls, river, town with lit windows, trees, LOD layout
-  (`--lods`).
+  (`--lods`), every biome (farmland, pools, park, industrial, bare rock, residential) and a junction.
 - Entrance on a real FloatingIsland (both addons in one scratch project, headless): the entrance
   places itself on the underside, the network moves into the belly, air inside the mouth.
 
@@ -118,7 +120,8 @@ FloatingIslands cutout edit in that repo (not made: README explains the three li
 
 ## Known issues
 
-- Detail-level seams can still show as faint lines where a coarse chunk meets a finer one.
+- Volumetric fog: keep `volumetric_fog_length` short (demo: 400 m). At 1200 m its depth slices
+  showed as nested rings on far walls. Depth fog covers the distance.
 - Far coarse chunks look smooth (64 m cells at level 0); raise `lod_distance` for more detail
   further away (more chunks).
 - Junction blends mix the field patterns of two tunnels in a smear where they meet.

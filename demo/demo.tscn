@@ -32,18 +32,18 @@ fog_sky_affect = 0.85
 volumetric_fog_enabled = true
 volumetric_fog_density = 0.0012
 volumetric_fog_albedo = Color(0.9, 0.85, 0.78, 1)
-volumetric_fog_length = 1200.0
+volumetric_fog_length = 400.0
 volumetric_fog_sky_affect = 0.0
 
-[node name="Demo" type="Node3D" unique_id=1089816454 node_paths=PackedStringArray("world", "camera")]
+[node name="Demo" type="Node3D" unique_id=1123982253 node_paths=PackedStringArray("world", "camera")]
 script = ExtResource("1_u10mr")
 world = NodePath("TunnelWorld")
 camera = NodePath("FlyCamera")
 
-[node name="WorldEnvironment" type="WorldEnvironment" parent="." unique_id=1855607769]
+[node name="WorldEnvironment" type="WorldEnvironment" parent="." unique_id=1382085887]
 environment = SubResource("Environment_xm42s")
 
-[node name="Sun" type="DirectionalLight3D" parent="." unique_id=1734589833]
+[node name="Sun" type="DirectionalLight3D" parent="." unique_id=1117048920]
 transform = Transform3D(0.81915206, -0.50643796, 0.26927787, 0, 0.4694716, 0.88294756, -0.57357645, -0.72326833, 0.38456863, 0, 0, 0)
 light_color = Color(1, 0.93, 0.82, 1)
 light_energy = 2.2
@@ -52,21 +52,21 @@ shadow_enabled = true
 shadow_bias = 0.05
 directional_shadow_max_distance = 2500.0
 
-[node name="TunnelWorld" type="Node3D" parent="." unique_id=1867226602 node_paths=PackedStringArray("target")]
+[node name="TunnelWorld" type="Node3D" parent="." unique_id=440362423 node_paths=PackedStringArray("target")]
 script = ExtResource("2_onu7k")
 settings = ExtResource("3_s1s6j")
 target = NodePath("../FlyCamera")
 
-[node name="FlyCamera" type="Camera3D" parent="." unique_id=910600787 node_paths=PackedStringArray("world")]
+[node name="FlyCamera" type="Camera3D" parent="." unique_id=1471715605 node_paths=PackedStringArray("world")]
 fov = 70.0
 near = 0.5
 far = 20000.0
 script = ExtResource("4_onvmd")
 world = NodePath("../TunnelWorld")
 
-[node name="HUD" type="CanvasLayer" parent="." unique_id=623673644]
+[node name="HUD" type="CanvasLayer" parent="." unique_id=81758494]
 
-[node name="Info" type="Label" parent="HUD" unique_id=1165238774 node_paths=PackedStringArray("world", "camera")]
+[node name="Info" type="Label" parent="HUD" unique_id=707728788 node_paths=PackedStringArray("world", "camera")]
 offset_left = 12.0
 offset_top = 8.0
 offset_right = 12.0
