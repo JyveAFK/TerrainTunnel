@@ -104,6 +104,9 @@ var _build_ms_total := 0.0
 var _entrances: Array = []
 var _y_band := Vector2.ZERO
 var _last_view_dir := Vector3.FORWARD
+var _select_task := -1        # WorkerThreadPool task working out the wanted chunks, or -1
+var _select_wanted: Dictionary = {}
+var _select_pos := Vector3.ZERO
 
 
 func _ready() -> void:
@@ -142,6 +145,7 @@ func _update_band() -> void:
 
 func _exit_tree() -> void:
 	_closing = true
+	_finish_select_task(false)
 	for key in _running.keys():
 		if _running[key] >= 0:
 			WorkerThreadPool.wait_for_task_completion(_running[key])
@@ -184,6 +188,7 @@ func regenerate() -> void:
 
 
 func _invalidate() -> void:
+	_finish_select_task(false)
 	for key in _chunks.keys():
 		var node = _chunks[key]
 		if node != null:
@@ -298,7 +303,7 @@ func get_average_build_ms() -> float:
 
 
 func is_loading() -> bool:
-	return _select_at.x == INF or not _queue.is_empty() or not _running.is_empty()
+	return _select_at.x == INF or _select_task >= 0 or not _queue.is_empty() or not _running.is_empty()
 
 
 func get_prop_count() -> int:
@@ -314,7 +319,9 @@ func _process(_delta: float) -> void:
 	var cam := get_viewport().get_camera_3d()
 	if cam != null:
 		_last_view_dir = (global_transform.basis.inverse() * -cam.global_transform.basis.z).normalized()
-	if network.revision != _candidate_rev:
+	if _select_task >= 0 and WorkerThreadPool.is_task_completed(_select_task):
+		_finish_select_task(true)
+	if network.revision != _candidate_rev and _select_task < 0:
 		_candidates.clear()
 		_candidate_grads.clear()
 		_candidate_rev = network.revision
@@ -332,7 +339,7 @@ func _process(_delta: float) -> void:
 	if finest != _finest:
 		_finest = finest
 		_select_at = Vector3(INF, INF, INF)
-	if _select_at.x == INF or pos.distance_to(_select_at) > reselect_distance:
+	if _select_task < 0 and (_select_at.x == INF or pos.distance_to(_select_at) > reselect_distance):
 		network.ensure(pos, view_distance)
 		_select(pos)
 	_start_jobs()
@@ -363,6 +370,7 @@ func _field_for_select(pos: Vector3) -> TunnelField:
 var _select_ms := 0.0
 var _select_ms_max := 0.0
 var _select_evals := 0
+var _apply_ms_max := 0.0
 
 
 ## Numbers for tools and the HUD.
@@ -403,16 +411,39 @@ func get_stats() -> Dictionary:
 		wanted[key.x] += 1
 		if _chunks.has(key):
 			wanted_built[key.x] += 1
-	return {"finest_now": _finest, "speed": snappedf(_speed, 0.1), "shown_per_lod": per_lod, "empty_shown": empty, "wanted_per_lod": wanted, "wanted_built_per_lod": wanted_built, "built_per_lod": _built_per_lod.slice(0, max_lod + 1), "select_ms": _select_ms, "select_ms_max": _select_ms_max,
+	return {"finest_now": _finest, "speed": snappedf(_speed, 0.1), "shown_per_lod": per_lod, "empty_shown": empty, "wanted_per_lod": wanted, "wanted_built_per_lod": wanted_built, "built_per_lod": _built_per_lod.slice(0, max_lod + 1), "select_ms": _select_ms, "select_ms_max": _select_ms_max, "apply_ms_max": snappedf(_apply_ms_max, 0.01),
 		"select_evals": _select_evals, "candidates_cached": _candidates.size(), "kept": _chunks.size() - _shown.size(),
 		"water_tiles": _water.get_tile_count() if _water != null else 0, "prop_tiles": _props.get_tile_count() if _props != null else 0}
 
 
+## Works out the wanted chunks round pos: on a worker thread (the surface tests take a few
+## hundred milliseconds on a slow machine), then _apply_select on the main thread.
 func _select(pos: Vector3) -> void:
+	_select_at = pos
+	_select_pos = pos
+	var field := _field_for_select(pos)
+	if use_threads:
+		_select_task = WorkerThreadPool.add_task(_select_job.bind(pos, field), false, "Tunnel select")
+	else:
+		_select_job(pos, field)
+		_apply_select()
+
+
+## Waits for a running selection. apply: use its result, else drop it.
+func _finish_select_task(apply: bool) -> void:
+	if _select_task < 0:
+		return
+	WorkerThreadPool.wait_for_task_completion(_select_task)
+	_select_task = -1
+	if apply and not _closing:
+		_apply_select()
+
+
+## Worker side: only reads the network and settings, and only this job touches the
+## candidate caches while it runs.
+func _select_job(pos: Vector3, field: TunnelField) -> void:
 	var t0 := Time.get_ticks_usec()
 	_select_evals = 0
-	_select_at = pos
-	var field := _field_for_select(pos)
 	var wanted := {}
 	var lo := Vector3i(floori((pos.x - view_distance) / root_size), floori(_y_band.x / root_size), floori((pos.z - view_distance) / root_size))
 	var hi := Vector3i(floori((pos.x + view_distance) / root_size), floori(_y_band.y / root_size), floori((pos.z + view_distance) / root_size))
@@ -420,27 +451,39 @@ func _select(pos: Vector3) -> void:
 		for y in range(lo.y, hi.y + 1):
 			for x in range(lo.x, hi.x + 1):
 				_visit(Vector4i(0, x, y, z), pos, field, wanted)
-	_desired = wanted
+	_select_wanted = wanted
+	_select_ms = float(Time.get_ticks_usec() - t0) / 1000.0
+	_select_ms_max = maxf(_select_ms_max, _select_ms)
+
+
+func _apply_select() -> void:
+	var t0 := Time.get_ticks_usec()
+	_desired = _select_wanted
+	_select_wanted = {}
 	_queue.clear()
-	var urgency: Dictionary = {}
-	var shown_below: Dictionary = {}
-	for s: Vector4i in _shown:
-		var k := s
-		while k.x > 0:
-			k = _parent(k)
-			shown_below[k] = true
 	for key: Vector4i in _desired:
 		if not _chunks.has(key) and not _running.has(key):
 			_queue.append(key)
-			urgency[key] = _urgency(key, pos, _tier(key, shown_below))
-	# Least urgent first: _start_jobs pops from the back.
-	_queue.sort_custom(func(a: Vector4i, b: Vector4i) -> bool: return urgency[a] < urgency[b])
+	_sort_queue(get_target_position())
 	_batch_total = _queue.size()
 	_batch_done = 0
 	_stepping.clear()
 	_resolve()
-	_select_ms = float(Time.get_ticks_usec() - t0) / 1000.0
-	_select_ms_max = maxf(_select_ms_max, _select_ms)
+	_apply_ms_max = maxf(_apply_ms_max, float(Time.get_ticks_usec() - t0) / 1000.0)
+
+
+## Orders the queue by _urgency (least urgent first: _start_jobs pops from the back).
+func _sort_queue(pos: Vector3) -> void:
+	var urgency: Dictionary = {}
+	var shown_below: Dictionary = {}
+	for sk: Vector4i in _shown:
+		var k := sk
+		while k.x > 0:
+			k = _parent(k)
+			shown_below[k] = true
+	for key: Vector4i in _queue:
+		urgency[key] = _urgency(key, pos, _tier(key, shown_below))
+	_queue.sort_custom(func(a: Vector4i, b: Vector4i) -> bool: return urgency[a] < urgency[b])
 
 
 ## Higher is more urgent. The queue sorts ascending and pops from the back.
