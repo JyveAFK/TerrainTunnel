@@ -9,8 +9,8 @@ extends TunnelEntrance
 ## the island's side and bottom shader (see README.md, "Entrances in floating islands") and
 ## list those materials in host_materials.
 ##
-## configure_network() also sets a TunnelSettings up to keep the whole network inside the
-## island's belly (an extent round the island's middle, at a height inside the rock).
+## configure_network() also sets the tunnel up to stay inside the island's belly (its length,
+## how far it swings, and its radius if the chosen size is too big for the island).
 ##
 ## Works by name (duck typing), so this script loads without the FloatingIslands addon.
 
@@ -77,24 +77,20 @@ func _underside(shape: Object, p: Vector2) -> float:
 	return s.z
 
 
-## Keeps the network inside the island: nodes only within half its radius of its middle,
-## the tunnels about 40% of the way down its belly, sized to fit.
+## Keeps the tunnel inside the island: about 40% of the way down its belly (the mouth sets
+## the height), short enough to stop well inside the far side, swinging only gently, and no
+## taller than about an eighth of the belly's depth (the size's radius is scaled down to fit
+## if need be).
 func configure_network(s: TunnelSettings) -> void:
 	var shape := _shape()
 	if shape == null:
 		return
-	var centre := island.global_position
-	if world != null:
-		centre = world.to_local(centre)
 	var radius: float = shape.get("radius")
 	var depth: float = shape.get("underside_depth")
-	s.extent_centre = Vector2(centre.x, centre.z)
-	s.extent_radius = radius * 0.5
-	s.region_size = minf(s.region_size, radius * 0.35)
-	s.main_radius = minf(s.main_radius, depth * 0.12)
-	s.base_height = centre.y - depth * 0.4
-	s.height_range = minf(s.height_range, depth * 0.05)
-	s.side_length_max = minf(s.side_length_max, radius * 0.2)
-	s.side_length_min = minf(s.side_length_min, s.side_length_max * 0.5)
+	tunnel_length = maxf(radius * 2.0 - inset - radius * 0.45, 400.0)
+	s.meander_degrees = minf(s.meander_degrees, 14.0)
+	var fit := depth * 0.12 / s.size_scale()
+	if s.base_radius > fit:
+		s.base_radius = fit
 	if world != null and world.is_node_ready():
 		world.regenerate()

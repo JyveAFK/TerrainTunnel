@@ -46,14 +46,27 @@ signal progress(done: int, total: int)
 ## 0 = always full detail.
 @export var full_detail_speed: float = 30.0
 
-@export_group("Look")
-## Rock material. Empty = the built-in layered strata shader (shaders/tunnel_rock.gdshader).
-@export var rock_material: Material
-## Material of the structural ribs and floor plates where terraced sections meet junction
-## caverns and entrances. Empty = plain concrete grey.
-@export var rib_material: Material
-## River material. Empty = the NoiseTerrain water shader.
+@export_group("Materials")
+## The ceiling and upper walls (also the end walls, the rock round an entrance mouth and the
+## lining of skylight shafts). Empty = the built-in layered strata shader
+## (shaders/tunnel_rock.gdshader).
+@export var roof_material: Material
+## The river bed, banks, terraces and the steps between them. Empty = the built-in shader:
+## strata on the steps, each biome's ground on the terraces (paving and roads, concrete,
+## grass, the farmland patchwork, mud, rubble).
+@export var floor_material: Material
+## The river and pools. Empty = the NoiseTerrain water shader.
 @export var water_material: Material
+## Trees, bushes and reeds. Empty = the built-in vertex-colour prop shader.
+@export var greenery_material: Material
+## Buildings, rocks, lamps and bridges. Empty = the built-in vertex-colour prop shader.
+## (Ignored for props from a TunnelPropSet with use_mesh_materials.)
+@export var structure_material: Material
+## The structural ribs and floor plates where terraces meet an entrance mouth, and the
+## collars of skylight shafts. Empty = plain concrete grey.
+@export var rib_material: Material
+
+@export_group("Look")
 @export var water: bool = true
 ## The rock casts shadows from both sides, so the sun only gets in through the skylights.
 @export var rock_shadows: bool = true
@@ -95,7 +108,8 @@ var _select_at := Vector3(INF, INF, INF)
 var _select_field: TunnelField
 var _select_field_at := Vector3(INF, INF, INF)
 var _closing := false
-var _rock_mat: Material
+var _roof_mat: Material
+var _floor_mat: Material
 var _water_mat: Material
 var _water: TunnelWater
 var _props: TunnelProps
@@ -108,7 +122,7 @@ var _batch_total := 0
 var _batch_done := 0
 var _build_ms_total := 0.0
 var _entrances: Array = []
-var _y_band := Vector2.ZERO
+var _field_boxes: Array[AABB] = []
 var _last_view_dir := Vector3.FORWARD
 var _sections: TunnelSections
 var _rib_mat: Material
@@ -128,7 +142,7 @@ func _ready() -> void:
 	_sections = TunnelSections.new()
 	_sections.name = "Sections"
 	add_child(_sections)
-	_sections.setup(self, settings, _rock_mat, _rib_mat)
+	_sections.setup(self, settings, _floor_mat, _roof_mat, _rib_mat)
 	if water:
 		_water = TunnelWater.new()
 		_water.name = "River"
@@ -138,23 +152,16 @@ func _ready() -> void:
 		_props = TunnelProps.new()
 		_props.name = "Props"
 		add_child(_props)
-		_props.setup(self, settings, prop_set)
+		_props.setup(self, settings, prop_set, structure_material, greenery_material)
 	_update_band()
-	print("[TunnelWorld] seed %d, region %.0f m, radius %.0f m, finest cell %.2f m" % [
-		settings.seed, settings.region_size, settings.main_radius, root_size / float(1 << max_lod) / float(chunk_resolution)])
+	print("[TunnelWorld] seed %d, size %s, radius %.0f m, width %.0f m, length %.0f m" % [
+		settings.seed, ["small", "medium", "large", "extra large"][int(settings.size)], settings.tunnel_radius(),
+		settings.tunnel_radius() * settings.width_stretch * 2.0, network.get_tunnel().length])
 
 
-## The heights chunks are looked for in: the network's band, stretched to take in every
-## entrance tunnel.
+## The boxes the cave-field chunks are looked for in (round the entrance mouth only).
 func _update_band() -> void:
-	var top := settings.base_height + settings.height_range + settings.main_radius * (1.0 + settings.radius_variation) * settings.chamber_scale + 80.0
-	var bottom := settings.base_height - settings.height_range - settings.main_radius * 1.6 - 80.0
-	if network != null:
-		for o in network.get_openings():
-			var op: TunnelOpening = o
-			top = maxf(top, op.world_centre().y + op.collar_radius * 2.0 + 80.0)
-			bottom = minf(bottom, op.world_centre().y - op.collar_radius * 2.0 - 80.0)
-	_y_band = Vector2(bottom, top)
+	_field_boxes = network.field_boxes() if network != null else ([] as Array[AABB])
 
 
 func _exit_tree() -> void:
@@ -317,22 +324,17 @@ func describe(p: Vector3) -> Dictionary:
 	for b in w.size():
 		if w[b] > w[best]:
 			best = b
-	return {"distance": d, "edge": e, "kind": ["main", "side", "cavern", "entrance"][e.kind],
+	return {"distance": d, "edge": e, "kind": ["main", "entrance"][e.kind],
 		"along": along, "across": across, "above_floor": above, "weights": w, "where": where,
 		"biome": TunnelSettings.BIOME_NAMES[best], "urban": e.urban(along)}
 
 
-## A good place to start: on the river bank of the main tunnel nearest the origin, a few
+## A good place to start: on the river bank near the start of the tunnel, a few
 ## metres up, looking along it.
 func find_start(height_above_floor: float = 30.0) -> Transform3D:
-	network.ensure(Vector3.ZERO, settings.region_size * 2.0)
-	var best: TunnelEdge = null
-	for e in network.all_edges():
-		var te: TunnelEdge = e
-		if te.kind == TunnelEdge.Kind.MAIN and not te.sweeps.is_empty() and (best == null or te.points[0].length() < best.points[0].length()):
-			best = te
-	if best == null:
-		return Transform3D(Basis(), Vector3(0, settings.base_height, 0))
+	var best := network.get_tunnel()
+	if best.sweeps.is_empty():
+		return Transform3D(Basis(), best.points[0])
 	var iv := best.sweeps[0]
 	var at := clampf(iv.x + 600.0, iv.x, (iv.x + iv.y) * 0.5)
 	var pr := TunnelProfile.make(best, settings, at)
@@ -381,7 +383,7 @@ func get_ceiling_height(p: Vector3) -> float:
 			continue
 		var flat := Vector3(p.x, edge.point_at(edge.project(p).x).y, p.z)
 		var pr := edge.project(flat)
-		if edge.sweep_index(pr.x) < 0 or pr.y > edge.value_at(edge.radius, pr.x) * 1.1:
+		if edge.sweep_index(pr.x) < 0 or pr.y > edge.value_at(edge.radius, pr.x) * settings.width_stretch * 1.1:
 			continue
 		var prof := TunnelProfile.make(edge, settings, pr.x)
 		var q := prof.to_plane(flat)
@@ -569,12 +571,16 @@ func _select_job(pos: Vector3, field: TunnelField) -> void:
 	var t0 := Time.get_ticks_usec()
 	_select_evals = 0
 	var wanted := {}
-	var lo := Vector3i(floori((pos.x - view_distance) / root_size), floori(_y_band.x / root_size), floori((pos.z - view_distance) / root_size))
-	var hi := Vector3i(floori((pos.x + view_distance) / root_size), floori(_y_band.y / root_size), floori((pos.z + view_distance) / root_size))
-	for z in range(lo.z, hi.z + 1):
-		for y in range(lo.y, hi.y + 1):
-			for x in range(lo.x, hi.x + 1):
-				_visit(Vector4i(0, x, y, z), pos, field, wanted)
+	var roots := {}
+	for fb in _field_boxes:
+		var lo := Vector3i((fb.position / root_size).floor())
+		var hi := Vector3i((fb.end / root_size).floor())
+		for z in range(lo.z, hi.z + 1):
+			for y in range(lo.y, hi.y + 1):
+				for x in range(lo.x, hi.x + 1):
+					roots[Vector4i(0, x, y, z)] = true
+	for key: Vector4i in roots:
+		_visit(key, pos, field, wanted)
 	_select_wanted = wanted
 	_select_ms = float(Time.get_ticks_usec() - t0) / 1000.0
 	_select_ms_max = maxf(_select_ms_max, _select_ms)
@@ -711,7 +717,12 @@ func _visit(key: Vector4i, pos: Vector3, field: TunnelField, wanted: Dictionary)
 	var near := box.get_center().distance_to(pos) - size * 0.866
 	if near > view_distance:
 		return
-	if not _is_candidate(key, field):
+	var inside := false
+	for fb in _field_boxes:
+		if fb.intersects(box):
+			inside = true
+			break
+	if not inside or not _is_candidate(key, field):
 		return
 	if key.x < maxi(_finest, 0) and near < size * lod_distance:
 		var l := key.x + 1
@@ -800,7 +811,7 @@ func _collect() -> void:
 		if r.mesh != null:
 			node = MeshInstance3D.new()
 			node.mesh = r.mesh
-			node.material_override = _rock_mat
+			node.material_override = _roof_mat
 			node.position = _chunk_box(key).position
 			node.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_DOUBLE_SIDED if rock_shadows else GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 			node.visible = false
@@ -958,19 +969,18 @@ func _make_materials() -> void:
 	var bumps: NoiseTexture2D = grey.duplicate()
 	bumps.as_normal_map = true
 	bumps.bump_strength = 6.0
-	_rock_mat = rock_material
-	if _rock_mat == null:
-		var m := ShaderMaterial.new()
-		m.shader = load("res://addons/mega_tunnel/shaders/tunnel_rock.gdshader")
-		m.set_shader_parameter("detail_noise", grey)
-		m.set_shader_parameter("detail_normal", bumps)
-		_rock_mat = m
-	if _rock_mat is ShaderMaterial:
-		var sm := _rock_mat as ShaderMaterial
-		sm.set_shader_parameter("channel_half_width", settings.channel_half_width)
-		sm.set_shader_parameter("pool_widening", settings.pool_widening)
-		sm.set_shader_parameter("field_seed", settings.seed)
-		sm.set_shader_parameter("road_width", settings.road_width)
+	var built_in: ShaderMaterial = null
+	if roof_material == null or floor_material == null:
+		built_in = ShaderMaterial.new()
+		built_in.shader = load("res://addons/mega_tunnel/shaders/tunnel_rock.gdshader")
+		built_in.set_shader_parameter("detail_noise", grey)
+		built_in.set_shader_parameter("detail_normal", bumps)
+		built_in.set_shader_parameter("channel_half_width", settings.channel_width())
+		built_in.set_shader_parameter("pool_widening", settings.pool_widening)
+		built_in.set_shader_parameter("field_seed", settings.seed)
+		built_in.set_shader_parameter("road_width", settings.road_width)
+	_roof_mat = roof_material if roof_material != null else built_in
+	_floor_mat = floor_material if floor_material != null else built_in
 	_rib_mat = rib_material
 	if _rib_mat == null:
 		var rm := StandardMaterial3D.new()
@@ -1034,5 +1044,11 @@ func get_rib_material() -> Material:
 	return _rib_mat
 
 
-func get_rock_material() -> Material:
-	return _rock_mat
+## The roof material in use (the built-in one if roof_material is empty).
+func get_roof_material() -> Material:
+	return _roof_mat
+
+
+## The floor material in use (the built-in one if floor_material is empty).
+func get_floor_material() -> Material:
+	return _floor_mat

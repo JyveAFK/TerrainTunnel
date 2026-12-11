@@ -3,8 +3,7 @@ extends SceneTree
 ## godot --path . -s tools/screenshot.gd -- [--only=start,up] [--size=1280x720]
 ## "--view=name:x:y:z:pitch:yaw" renders your own views (repeatable, degrees).
 ## "--scene=res://demo/entrance_demo.tscn" uses another scene (its camera's start is "start").
-## "--biomes" adds a shot in the middle of the nearest zone of each biome, and "--junction" one
-## in the nearest junction cavern. "--shaft" puts a TunnelShaft in the ceiling 150 m ahead of
+## "--biomes" adds a shot in the middle of the nearest zone of each biome. "--shaft" puts a TunnelShaft in the ceiling 150 m ahead of
 ## the start and adds a shot looking up at it.
 
 var shots := [
@@ -15,6 +14,8 @@ var shots := [
 	# Raised over the river, to see the terraces climbing both walls.
 	["start_high", "start", -12.0, 0.0, Vector3(-30.0, 70.0, 0.0)],
 	["start_high_side", "start", -18.0, 55.0, Vector3(-30.0, 70.0, 0.0)],
+	# Well up over the river, to see the whole width.
+	["start_wide", "start", -12.0, 0.0, Vector3(-150.0, 260.0, 0.0)],
 ]
 
 
@@ -69,18 +70,6 @@ func _run() -> void:
 			var xf := _find_biome(world, b, world.to_local(start.origin))
 			if xf != Transform3D():
 				list.append(["biome_" + TunnelSettings.BIOME_NAMES[b].replace(" ", "_"), world.to_global(xf.origin), rad_to_deg(xf.basis.get_euler().x), rad_to_deg(xf.basis.get_euler().y)])
-	if OS.get_cmdline_user_args().has("--junction"):
-		list = list.duplicate()
-		var best: TunnelEdge = null
-		for e in world.network.all_edges():
-			var te: TunnelEdge = e
-			if te.kind == TunnelEdge.Kind.NODE and (best == null or te.points[0].distance_to(world.to_local(start.origin)) < best.points[0].distance_to(world.to_local(start.origin))):
-				best = te
-		if best != null:
-			var c := best.points[0]
-			var p := c + Vector3(best.radius[0] * 0.55, -best.floor_drop[0] + 45.0, best.radius[0] * 0.3)
-			var yaw := atan2(-(c.x - p.x), -(c.z - p.z))
-			list.append(["junction", world.to_global(p), -8.0, rad_to_deg(yaw)])
 	if OS.get_cmdline_user_args().has("--shaft"):
 		list = list.duplicate()
 		var ahead: Vector3 = world.to_local(start.origin - start.basis.z * 150.0)
@@ -91,6 +80,7 @@ func _run() -> void:
 			var shaft := TunnelShaft.new()
 			shaft.name = "TestShaft"
 			shaft.world = world
+			shaft.radius = 20.0 * world.settings.size_scale()
 			shaft.position = Vector3(ahead.x, ceil_y + 80.0, ahead.z)
 			world.add_child(shaft)
 			await process_frame
@@ -136,8 +126,6 @@ func _find_biome(world: TunnelWorld, biome: int, near: Vector3) -> Transform3D:
 	world.network.ensure(near, 6000.0)
 	for e in world.network.all_edges():
 		var te: TunnelEdge = e
-		if te.kind != TunnelEdge.Kind.MAIN:
-			continue
 		var at := 200.0
 		while at < te.length - 200.0:
 			if te.biome_weights(at)[biome] > 0.95 and te.biome_weights(at + 300.0)[biome] > 0.9:

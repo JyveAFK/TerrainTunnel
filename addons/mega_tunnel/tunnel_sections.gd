@@ -15,7 +15,8 @@ extends Node3D
 
 var _world: TunnelWorld
 var _settings: TunnelSettings
-var _rock_mat: Material
+var _floor_mat: Material
+var _roof_mat: Material
 var _rib_mat: Material
 var _sections := {}        # Vector3i(edge id, index, stretch) -> _Section
 var _queue: Array[Vector3i] = []
@@ -37,8 +38,10 @@ class _Section:
 	var edge: TunnelEdge
 	var s0: float = 0.0
 	var s1: float = 0.0
-	var rib_start := false
-	var rib_end := false
+	## Bits: 1 rib at the start, 2 rib at the end, 4 end wall at the start, 8 end wall at the end.
+	var ends: int = 0
+	## Which part of the piece (TunnelSectionMesher.PART_*).
+	var part: int = 0
 	var box := AABB()
 	var want: int = 0          # level wanted now
 	var lod: int = -1          # level on screen (-1 = nothing yet)
@@ -46,10 +49,11 @@ class _Section:
 	var gap: float = 0.0       # metres from the target to the box at the last selection
 
 
-func setup(world: TunnelWorld, settings: TunnelSettings, rock_mat: Material, rib_mat: Material) -> void:
+func setup(world: TunnelWorld, settings: TunnelSettings, floor_mat: Material, roof_mat: Material, rib_mat: Material) -> void:
 	_world = world
 	_settings = settings
-	_rock_mat = rock_mat
+	_floor_mat = floor_mat
+	_roof_mat = roof_mat
 	_rib_mat = rib_mat
 
 
@@ -129,18 +133,26 @@ func get_stats() -> Dictionary:
 		"section_vertices": _vertices}
 
 
-## Level on screen and level wanted for the section holding distance `at` along `edge`:
+## Level on screen and level wanted for the river and lower terraces (the inner parts, the
+## coarser of the two sides) of the section holding distance `at` along `edge`:
 ## Vector2i(shown, wanted), x = -1 when nothing is drawn there yet, Vector2i(-1, -1) when it
 ## isn't a section.
 func lod_at(edge: TunnelEdge, at: float) -> Vector2i:
 	var stretch := edge.sweep_index(at)
 	if stretch < 0:
 		return Vector2i(-1, -1)
-	var key := Vector3i(edge.id, floori(at / _settings.section_length), stretch)
-	var sec: _Section = _sections.get(key)
-	if sec == null:
-		return Vector2i(-1, -1)
-	return Vector2i(sec.lod, sec.want)
+	var out := Vector2i(-2, -1)
+	for part: int in [0, 2]:
+		var key := Vector3i(edge.id, floori(at / _settings.section_length), stretch * TunnelSectionMesher.PART_COUNT + part)
+		var sec: _Section = _sections.get(key)
+		if sec == null:
+			return Vector2i(-1, -1)
+		if sec.lod < 0:
+			out.x = -1
+		elif out.x != -1:
+			out.x = maxi(out.x, sec.lod)
+		out.y = maxi(out.y, sec.want)
+	return out
 
 
 func update(pos: Vector3, view_dir: Vector3) -> void:
@@ -153,6 +165,13 @@ func update(pos: Vector3, view_dir: Vector3) -> void:
 		_sort(pos, view_dir)
 	_start_jobs()
 	_collect()
+
+
+## How far sections are drawn: the world's view_distance, further in the bigger tunnels
+## (half the size factor times it, at least once), so the far end of a wide bend is not cut
+## off. The far parts are at the coarsest level and cheap.
+func view_distance() -> float:
+	return _world.view_distance * maxf(1.0, _settings.size_scale() * 0.5)
 
 
 func _lod_for(gap: float, current: int) -> int:
@@ -169,7 +188,7 @@ func _lod_for(gap: float, current: int) -> int:
 
 func _select(pos: Vector3) -> void:
 	_select_at = pos
-	var view := _world.view_distance
+	var view := view_distance()
 	var box := AABB(pos, Vector3.ZERO).grow(view)
 	var seen := {}
 	var length := _settings.section_length
@@ -185,31 +204,52 @@ func _select(pos: Vector3) -> void:
 				var s1 := minf(iv.y, float(k + 1) * length)
 				if s1 - s0 < 1.0:
 					continue
-				var key := Vector3i(edge.id, k, stretch)
-				var sec: _Section = _sections.get(key)
-				if sec == null:
+				# Rough box of the whole piece, to skip far ones before working out the parts.
+				var missing := false
+				for part in TunnelSectionMesher.PART_COUNT:
+					if not _sections.has(Vector3i(edge.id, k, stretch * TunnelSectionMesher.PART_COUNT + part)):
+						missing = true
+						break
+				if missing:
 					var a := edge.point_at(s0)
 					var b := edge.point_at(s1)
 					var m := edge.point_at((s0 + s1) * 0.5)
-					var sbox := AABB(a, Vector3.ZERO).expand(b).expand(m)
-					sbox = sbox.grow(maxf(edge.value_at(edge.radius, s0), edge.value_at(edge.radius, s1)) * 1.05 + grow)
-					var gap0 := _gap(sbox, pos)
-					if gap0 > view:
+					var rough := AABB(a, Vector3.ZERO).expand(b).expand(m)
+					rough = rough.grow(maxf(edge.value_at(edge.radius, s0), edge.value_at(edge.radius, s1)) * _settings.width_stretch * 1.05 + grow)
+					if _gap(rough, pos) > view:
 						continue
-					sec = _Section.new()
-					sec.key = key
-					sec.edge = edge
-					sec.s0 = s0
-					sec.s1 = s1
-					sec.rib_start = absf(s0 - iv.x) < 0.01
-					sec.rib_end = absf(s1 - iv.y) < 0.01
-					sec.box = sbox
-					_sections[key] = sec
-				sec.gap = _gap(sec.box, pos)
-				if sec.gap > view * 1.05:
-					continue
-				sec.want = _lod_for(sec.gap, sec.lod)
-				seen[key] = true
+					var boxes := TunnelSectionMesher.part_boxes(edge, _settings, s0, s1)
+					var at_start := absf(s0 - iv.x) < 0.01
+					var at_end := absf(s1 - iv.y) < 0.01
+					var first := stretch == 0
+					var last := stretch == edge.sweeps.size() - 1
+					for part in TunnelSectionMesher.PART_COUNT:
+						var pkey := Vector3i(edge.id, k, stretch * TunnelSectionMesher.PART_COUNT + part)
+						if _sections.has(pkey):
+							continue
+						var ps := _Section.new()
+						ps.key = pkey
+						ps.edge = edge
+						ps.s0 = s0
+						ps.s1 = s1
+						ps.part = part
+						# A stretch end meets the cave field (rib over the seam), or is the
+						# closed end of the tunnel (end wall). Both go with the ceiling part.
+						if part == TunnelSectionMesher.PART_ROOF:
+							if at_start:
+								ps.ends |= 1 if (not first or edge.field_at_start) else 4
+							if at_end:
+								ps.ends |= 2 if (not last or edge.field_at_end) else 8
+						ps.box = boxes[part]
+						_sections[ps.key] = ps
+				for part in TunnelSectionMesher.PART_COUNT:
+					var key := Vector3i(edge.id, k, stretch * TunnelSectionMesher.PART_COUNT + part)
+					var sec: _Section = _sections[key]
+					sec.gap = _gap(sec.box, pos)
+					if sec.gap > view * 1.05:
+						continue
+					sec.want = _lod_for(sec.gap, sec.lod)
+					seen[key] = true
 	# Drop sections out of range.
 	for key: Vector3i in _sections.keys():
 		if not seen.has(key) and not _running.has(key):
@@ -264,26 +304,39 @@ func _start_jobs() -> void:
 			continue
 		var lod := sec.want
 		if _world.use_threads:
-			_running[key] = WorkerThreadPool.add_task(_build.bind(key, sec.edge, sec.s0, sec.s1, lod, _shafts, sec.rib_start, sec.rib_end), false, "Tunnel section")
+			_running[key] = WorkerThreadPool.add_task(_build.bind(key, sec.edge, sec.s0, sec.s1, lod, _shafts, sec.ends, sec.part), false, "Tunnel section")
 		else:
 			_running[key] = -1
-			_build(key, sec.edge, sec.s0, sec.s1, lod, _shafts, sec.rib_start, sec.rib_end)
+			_build(key, sec.edge, sec.s0, sec.s1, lod, _shafts, sec.ends, sec.part)
 			if float(Time.get_ticks_usec() - start) > _world.main_thread_budget_ms * 1000.0:
 				break
 
 
-func _build(key: Vector3i, edge: TunnelEdge, s0: float, s1: float, lod: int, shafts: PackedVector4Array, rib_start: bool, rib_end: bool) -> void:
+func _build(key: Vector3i, edge: TunnelEdge, s0: float, s1: float, lod: int, shafts: PackedVector4Array, ends: int, part: int) -> void:
 	if _closing:
 		return
 	var t0 := Time.get_ticks_usec()
-	var res := TunnelSectionMesher.build(edge, _settings, s0, s1, lod, shafts, rib_start, rib_end)
+	var res := TunnelSectionMesher.build(edge, _settings, s0, s1, lod, shafts, (ends & 1) != 0, (ends & 2) != 0, (ends & 4) != 0, (ends & 8) != 0, part)
 	var mesh: ArrayMesh = null
+	# Which material each surface takes: 0 floor, 1 roof, 2 rib.
+	var roles := PackedInt32Array()
 	if not res.is_empty():
 		mesh = ArrayMesh.new()
-		mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, res.arrays, [], {}, TunnelSectionMesher.CUSTOM_FLAGS)
+		var floor_arrays: Array = res.floor
+		var roof_arrays: Array = res.roof
+		if not floor_arrays.is_empty():
+			mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, floor_arrays, [], {}, TunnelSectionMesher.CUSTOM_FLAGS)
+			roles.append(0)
+		if not roof_arrays.is_empty():
+			mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, roof_arrays, [], {}, TunnelSectionMesher.CUSTOM_FLAGS)
+			roles.append(1)
+		if res.cap != null:
+			mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, res.cap, [], {}, TunnelSectionMesher.CUSTOM_FLAGS)
+			roles.append(1)
 		if res.rib != null:
 			mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, res.rib)
-	var out := {"key": key, "lod": lod, "mesh": mesh, "origin": res.get("origin", Vector3.ZERO),
+			roles.append(2)
+	var out := {"key": key, "lod": lod, "mesh": mesh, "roles": roles, "origin": res.get("origin", Vector3.ZERO),
 		"ms": float(Time.get_ticks_usec() - t0) / 1000.0, "vertices": res.get("vertices", 0)}
 	_mutex.lock()
 	_results.append(out)
@@ -309,9 +362,9 @@ func _collect() -> void:
 			continue
 		var mesh: ArrayMesh = r.mesh
 		if mesh != null:
-			mesh.surface_set_material(0, _rock_mat)
-			if mesh.get_surface_count() > 1:
-				mesh.surface_set_material(1, _rib_mat)
+			var roles: PackedInt32Array = r.roles
+			for i in roles.size():
+				mesh.surface_set_material(i, [_floor_mat, _roof_mat, _rib_mat][roles[i]])
 		if sec.node == null:
 			sec.node = MeshInstance3D.new()
 			sec.node.name = "Section_%d_%d_%d" % [key.x, key.y, key.z]
@@ -353,7 +406,7 @@ func profile_at(p: Vector3) -> Dictionary:
 		if edge.sweep_index(pr.x) < 0:
 			continue
 		var r := edge.value_at(edge.radius, pr.x)
-		if pr.y > r * 1.3 + _settings.max_displacement() or pr.y >= best_d:
+		if pr.y > r * _settings.width_stretch * 1.15 + _settings.max_displacement() or pr.y >= best_d:
 			continue
 		var prof := TunnelProfile.make(edge, _settings, pr.x)
 		var q := prof.to_plane(p)

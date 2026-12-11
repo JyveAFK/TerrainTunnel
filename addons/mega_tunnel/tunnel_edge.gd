@@ -1,12 +1,11 @@
 class_name TunnelEdge
 extends RefCounted
-## One tunnel of the network: a centreline (baked from a Curve3D) with a radius, floor depth
-## and river width at every point, and its biome zones. A junction
-## cavern is an edge with a single point.
+## The tunnel: a level centreline (baked from a Curve3D) with a radius, floor depth and
+## river width at every point, and its biome zones.
 ##
 ## Never changed after finish(), so worker threads can read it freely.
 
-enum Kind { MAIN, SIDE, NODE, ENTRANCE }
+enum Kind { MAIN, ENTRANCE }
 
 var id: int = 0
 var kind: int = Kind.MAIN
@@ -26,9 +25,13 @@ var seg_len := PackedFloat32Array()
 ## Right vector at each point (the average of the segments either side), for smooth sections.
 var point_rights := PackedVector3Array()
 ## Stretches drawn as terraced sections (x = start, y = end, distance along). The rest of
-## the tunnel (junction caverns, forks, entrance mouths, dead ends) is drawn from the cave
-## field (TunnelField), which stops where these start.
+## the tunnel (an entrance mouth) is drawn from the cave field (TunnelField), which stops
+## where these start.
 var sweeps := PackedVector2Array()
+## Whether the first and last stretch meet the cave field (terraces taper flat and a rib
+## covers the seam) or are closed off with a flat end wall.
+var field_at_start := false
+var field_at_end := false
 ## Terraces on the left (x) and right (y) of the river.
 var terraces := Vector2i(4, 4)
 var length: float = 0.0
@@ -44,9 +47,6 @@ var biome_blend: float = 200.0
 ## Offset added to the along-distance in the texture coordinates, so two tunnels don't
 ## draw the same field pattern.
 var uv_offset: float = 0.0
-## Ids of the nodes at each end (-1 for none), for the HUD and tools.
-var start_node := Vector2i(-99999, -99999)
-var end_node := Vector2i(-99999, -99999)
 
 const COARSE := 8
 
@@ -83,7 +83,7 @@ func finish(settings: TunnelSettings) -> void:
 	max_radius = 0.0
 	for r in radius:
 		max_radius = maxf(max_radius, r)
-	var grow := max_radius + settings.max_displacement() + settings.junction_blend
+	var grow := max_radius * settings.width_stretch + settings.max_displacement() + settings.junction_blend
 	var box := AABB(points[0], Vector3.ZERO)
 	for p in points:
 		box = box.expand(p)
@@ -92,7 +92,7 @@ func finish(settings: TunnelSettings) -> void:
 	biome_blend = settings.biome_blend
 	uv_offset = float(absi(id) % 61) * 6000.0
 	# The river widens into pools in the pools biome.
-	if kind != Kind.NODE and settings.pool_widening > 1.0:
+	if settings.pool_widening > 1.0:
 		for i in n:
 			var w := biome_weights(s[i])
 			channel[i] = channel[i] * (1.0 + (settings.pool_widening - 1.0) * w[TunnelSettings.POOLS])
@@ -199,13 +199,19 @@ func sweep_index(at: float) -> int:
 	return -1
 
 
-## 1 well inside a sweep stretch, easing to 0 towards its ends (terraces flatten out to
-## meet the caverns), 0 outside.
+## 1 well inside a sweep stretch, easing to 0 towards an end that meets the cave field
+## (terraces flatten out to meet the rock there), 0 outside.
 func taper_at(at: float, distance: float) -> float:
 	var i := sweep_index(at)
 	if i < 0:
 		return 0.0
-	var d := minf(at - sweeps[i].x, sweeps[i].y - at)
+	var d := INF
+	if i > 0 or field_at_start:
+		d = at - sweeps[i].x
+	if i < sweeps.size() - 1 or field_at_end:
+		d = minf(d, sweeps[i].y - at)
+	if d == INF:
+		return 1.0
 	return smoothstep(0.0, maxf(distance, 1.0), d)
 
 

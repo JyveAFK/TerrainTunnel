@@ -64,7 +64,7 @@ func _init(p_settings: TunnelSettings, p_edges: Array, p_openings: Array, centre
 	_corner = settings.floor_corner
 	_depth = settings.channel_depth
 	_floor_noise = settings.floor_noise_amount
-	_wall_amount = settings.wall_noise_amount
+	_wall_amount = settings.wall_amount()
 	_ledge_depth = settings.ledge_depth
 	_ledge_spacing = maxf(settings.ledge_spacing, 1.0)
 
@@ -261,12 +261,12 @@ func sweep_margin(p: Vector3) -> float:
 		var te: TunnelEdge = e
 		if te.sweeps.is_empty():
 			continue
-		var reach := te.max_radius * 1.2 + disp + 10.0
+		var reach := te.max_radius * settings.width_stretch * 1.2 + disp + 10.0
 		var box := te.aabb
 		if p.x < box.position.x - reach or p.x > box.end.x + reach or p.z < box.position.z - reach or p.z > box.end.z + reach:
 			continue
 		var pr := te.project(p)
-		var band := te.value_at(te.radius, pr.x) * 1.2 + disp + 10.0 - pr.y
+		var band := te.value_at(te.radius, pr.x) * settings.width_stretch * 1.2 + disp + 10.0 - pr.y
 		if band < best:
 			continue
 		for iv in te.sweeps:
@@ -284,7 +284,7 @@ func chunk_covered(p: Vector3, half: float) -> bool:
 	var near: Array[TunnelEdge] = []
 	for e in edges:
 		var te: TunnelEdge = e
-		var reach := te.max_radius * 1.2 + disp + 10.0 + half
+		var reach := te.max_radius * settings.width_stretch * 1.2 + disp + 10.0 + half
 		var box := te.aabb
 		if p.x < box.position.x - reach or p.x > box.end.x + reach or p.z < box.position.z - reach or p.z > box.end.z + reach or p.y < box.position.y - reach or p.y > box.end.y + reach:
 			continue

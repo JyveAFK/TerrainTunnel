@@ -1,7 +1,7 @@
 class_name TunnelWater
 extends Node3D
-## The river: a ribbon of water down the channel of every tunnel, in tiles along it, plus a
-## round pool in each junction cavern. Built near the target, freed when far.
+## The river: a ribbon of water down the tunnel's channel, in tiles along it. Built near the
+## target, freed when far.
 ##
 ## The water sits `water_below_floor` under the floor, so the ribbon can be a little wider
 ## than the channel and its edges stay hidden under the banks.
@@ -41,13 +41,6 @@ func update(pos: Vector3) -> void:
 	var keep := {}
 	for e in _world.network.edges_near(box):
 		var edge: TunnelEdge = e
-		if edge.kind == TunnelEdge.Kind.NODE:
-			var key := Vector3i(edge.id, -1, 0)
-			if edge.points[0].distance_to(pos) < reach + 300.0:
-				keep[key] = true
-				if not _tiles.has(key):
-					_add(key, _pool_mesh(edge), edge.points[0])
-			continue
 		var count := ceili(edge.length / TILE)
 		for t in count:
 			var mid := edge.point_at((float(t) + 0.5) * TILE)
@@ -95,22 +88,6 @@ func _ribbon_mesh(edge: TunnelEdge, s0: float, s1: float, origin: Vector3) -> Me
 				st.add_vertex(v)
 		prev_l = l
 		prev_r = r
-	st.index()
-	return _fix_winding(st.commit())
-
-
-func _pool_mesh(edge: TunnelEdge) -> Mesh:
-	var st := SurfaceTool.new()
-	st.begin(Mesh.PRIMITIVE_TRIANGLES)
-	var r := edge.channel[0] * 1.1
-	var y := -edge.floor_drop[0] - _settings.water_below_floor
-	var sides := 40
-	for i in sides:
-		var a0 := TAU * float(i) / float(sides)
-		var a1 := TAU * float(i + 1) / float(sides)
-		for v in [Vector3(0, y, 0), Vector3(cos(a1) * r, y, sin(a1) * r), Vector3(cos(a0) * r, y, sin(a0) * r)]:
-			st.set_normal(Vector3.UP)
-			st.add_vertex(v)
 	st.index()
 	return _fix_winding(st.commit())
 

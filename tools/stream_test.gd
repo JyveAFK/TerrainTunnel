@@ -42,8 +42,8 @@ func _run() -> void:
 		await process_frame
 		worst = maxf(worst, float(Time.get_ticks_usec() - f0) / 1000.0)
 		frames += 1
-	print("[stream_test] first build: %.2f s, %d frames, chunks on screen %d, built %d, avg build %.1f ms, worst frame %.1f ms" % [
-		float(Time.get_ticks_msec() - t0) / 1000.0, frames, world.get_chunk_count(), world.get_built_count(), world.get_average_build_ms(), worst])
+	print("[stream_test] first build: %.2f s, %d frames, sections %d, cave-field chunks %d, worst frame %.1f ms" % [
+		float(Time.get_ticks_msec() - t0) / 1000.0, frames, int(world.get_stats().get("sections", 0)), world.get_chunk_count(), worst])
 	# Wait for props too.
 	for i in 300:
 		await process_frame
@@ -83,7 +83,8 @@ func _run() -> void:
 		worst = maxf(worst, float(Time.get_ticks_usec() - f0) / 1000.0)
 		frames += 1
 		time += dt
-		if world.get_chunk_count() == 0:
+		# Nothing drawn under the camera (no section there yet).
+		if world.section_lod_at(edge, at).x < 0 and edge.sweep_index(at) >= 0:
 			holes += 1
 		if frames % 30 == 0:
 			# Detail under the camera and 150 m ahead, on the floor: wanted minus shown.
@@ -106,7 +107,7 @@ func _run() -> void:
 					if l.x == l.y:
 						lag_ok += 1
 	var wall := float(Time.get_ticks_msec() - t1) / 1000.0
-	print("[stream_test] flew %.0f m at %.0f m/s: %d frames in %.1f s (%.0f fps here), worst frame %.1f ms, chunks built %d, on screen %d, waiting %d, props %d, empty frames %d" % [
+	print("[stream_test] flew %.0f m at %.0f m/s: %d frames in %.1f s (%.0f fps here), worst frame %.1f ms, chunks built %d, on screen %d, waiting %d, props %d, frames with nothing under the camera %d" % [
 		speed * seconds, speed, frames, wall, float(frames) / wall, worst, world.get_built_count() - start_built, world.get_chunk_count(), world.get_pending_count(), world.get_prop_count(), holes])
 	print("[stream_test] detail near camera: %d%% of samples at full detail, %.2f levels short on average" % [
 		roundi(100.0 * float(lag_ok) / maxf(float(lag_n), 1.0)), lag_sum / maxf(float(lag_n), 1.0)])

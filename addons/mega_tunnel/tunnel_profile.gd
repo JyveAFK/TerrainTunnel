@@ -15,12 +15,15 @@ var settings: TunnelSettings
 var at: float = 0.0
 var centre := Vector3.ZERO
 var right := Vector3.RIGHT
-## Radius, bank level below the centreline, river half-width, channel depth.
+## Radius (half the height), half the width (radius x stretch: the section is an oval),
+## bank level below the centreline, river half-width, channel depth.
 var r: float = 0.0
+var hw: float = 0.0
 var fd: float = 0.0
 var ch: float = 0.0
 var depth: float = 0.0
-## 1 well inside a terraced stretch, 0 at its ends (flat floor to meet the caverns).
+## 1 well inside a terraced stretch, 0 at an end that meets an entrance mouth (flat floor
+## and a round section there, to meet the rock collar).
 var taper: float = 1.0
 var weights := PackedFloat32Array()
 ## Share of the ground that is town, industry or farmland (roads go there).
@@ -58,7 +61,8 @@ func _setup(p_edge: TunnelEdge, p_settings: TunnelSettings, p_at: float) -> void
 	fd = edge.value_at(edge.floor_drop, at)
 	ch = edge.value_at(edge.channel, at)
 	depth = settings.channel_depth
-	taper = edge.taper_at(at, settings.terrace_taper)
+	taper = edge.taper_at(at, settings.terrace_taper * settings.size_scale())
+	hw = r * lerpf(1.0, settings.width_stretch, taper)
 	weights = edge.biome_weights(at)
 	roads_wanted = weights[TunnelSettings.RESIDENTIAL] + weights[TunnelSettings.INDUSTRIAL] + weights[TunnelSettings.FARMLAND] * 0.7
 	for side in 2:
@@ -74,7 +78,7 @@ func _layout_side(side: int) -> void:
 	var vary := settings.terrace_variation
 	var rise := settings.terrace_rise * r * taper if n > 1 else 0.0
 	var yf := -fd + rise
-	var xf := sqrt(maxf(r * r - yf * yf, 1.0))
+	var xf := hw / r * sqrt(maxf(r * r - yf * yf, 1.0))
 	var start := ch + 2.0
 	xf = maxf(xf, start + float(n) * 8.0)
 	# Shelf widths and step heights wander slowly along the tunnel.
@@ -183,11 +187,15 @@ func fits(x: float, half: float, keep_off_road := true) -> bool:
 	return true
 
 
-## The ceiling's distance from the centreline at angle `phi` (from +x round over the top).
+## The ceiling's distance from the centreline at angle `phi` (from +x round over the top):
+## the oval, plus the lumps (faded out towards the feet so the ceiling meets the terraces).
 func roof_radius(phi: float) -> float:
-	var dirv := right * cos(phi) + Vector3.UP * sin(phi)
+	var c := cos(phi)
+	var sn := sin(phi)
+	var oval := hw * r / sqrt(r * r * c * c + hw * hw * sn * sn)
+	var dirv := right * c + Vector3.UP * sn
 	var w := smoothstep(0.0, 0.3, minf(phi - roof_from, roof_to - phi))
-	return r + settings.wall_noise_amount * settings.wall_noise(centre + dirv * r) * w
+	return oval + settings.wall_amount() * settings.wall_noise(centre + dirv * oval) * w
 
 
 ## A point of the ceiling, in the section plane.
@@ -214,7 +222,7 @@ func roof_y(x: float) -> float:
 	if absf(x) > foot[side].x:
 		return NAN
 	# Solve r(phi) cos(phi) = x on the upper arc (a few Newton steps from the plain circle).
-	var phi := acos(clampf(x / r, -1.0, 1.0))
+	var phi := acos(clampf(x / hw, -1.0, 1.0))
 	phi = clampf(phi, roof_from, roof_to)
 	for i in 4:
 		var rr := roof_radius(phi)

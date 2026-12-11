@@ -98,7 +98,7 @@ func _build_lining(w: TunnelWorld) -> void:
 		collars.quad(d0 * outer + Vector3.UP * bottom, d1 * outer + Vector3.UP * bottom, d1 * outer + Vector3.UP * (bottom + 8.0), d0 * outer + Vector3.UP * (bottom + 8.0), -inward)
 	var mesh := ArrayMesh.new()
 	mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, walls.arrays())
-	mesh.surface_set_material(0, w.get_rock_material())
+	mesh.surface_set_material(0, w.get_roof_material())
 	mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, collars.arrays())
 	mesh.surface_set_material(1, w.get_rib_material())
 	_lining = MeshInstance3D.new()

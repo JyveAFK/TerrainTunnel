@@ -46,32 +46,32 @@ shader_parameter/tunnel_cut_count = null
 shader_parameter/rock_colour = null
 shader_parameter/grass_colour = null
 
-[node name="EntranceDemo" type="Node3D" unique_id=938166912]
+[node name="EntranceDemo" type="Node3D" unique_id=1900972029]
 
-[node name="WorldEnvironment" type="WorldEnvironment" parent="." unique_id=1210183296]
+[node name="WorldEnvironment" type="WorldEnvironment" parent="." unique_id=940980757]
 environment = SubResource("Environment_xm42s")
 
-[node name="Sun" type="DirectionalLight3D" parent="." unique_id=1875112823]
+[node name="Sun" type="DirectionalLight3D" parent="." unique_id=2134750293]
 transform = Transform3D(0.9396926, -0.2198463, 0.26200262, 0, 0.76604444, 0.6427876, -0.34202012, -0.60402274, 0.7198463, 0, 0, 0)
 light_energy = 2.0
 shadow_enabled = true
 directional_shadow_max_distance = 3000.0
 
-[node name="TunnelWorld" type="Node3D" parent="." unique_id=356177368 node_paths=PackedStringArray("target")]
+[node name="TunnelWorld" type="Node3D" parent="." unique_id=1612625765 node_paths=PackedStringArray("target")]
 script = ExtResource("1_rrtca")
 settings = ExtResource("2_om32g")
 target = NodePath("../FlyCamera")
 
-[node name="Mountain" type="MeshInstance3D" parent="." unique_id=1486578920]
+[node name="Mountain" type="MeshInstance3D" parent="." unique_id=930169448]
 material_override = SubResource("ShaderMaterial_d8ovp")
 script = ExtResource("4_d852r")
 
-[node name="TunnelEntrance" type="Node3D" parent="." unique_id=261878132 node_paths=PackedStringArray("world")]
+[node name="TunnelEntrance" type="Node3D" parent="." unique_id=397007275 node_paths=PackedStringArray("world")]
 script = ExtResource("5_kt7at")
 world = NodePath("../TunnelWorld")
 host_materials = Array[ShaderMaterial]([SubResource("ShaderMaterial_d8ovp")])
 
-[node name="FlyCamera" type="Camera3D" parent="." unique_id=1148455482 node_paths=PackedStringArray("world")]
+[node name="FlyCamera" type="Camera3D" parent="." unique_id=1412089242 node_paths=PackedStringArray("world")]
 transform = Transform3D(0.9702957, -0.016875617, 0.2413326, 0, 0.9975641, 0.06975647, -0.2419219, -0.067684405, 0.96793216, 120, 40, 420)
 fov = 70.0
 near = 0.5
@@ -80,9 +80,9 @@ script = ExtResource("6_n0is2")
 world = NodePath("../TunnelWorld")
 keep_out_of_rock = false
 
-[node name="HUD" type="CanvasLayer" parent="." unique_id=1530463383]
+[node name="HUD" type="CanvasLayer" parent="." unique_id=805555971]
 
-[node name="Info" type="Label" parent="HUD" unique_id=173835776 node_paths=PackedStringArray("world", "camera")]
+[node name="Info" type="Label" parent="HUD" unique_id=2108420062 node_paths=PackedStringArray("world", "camera")]
 offset_left = 12.0
 offset_top = 8.0
 offset_right = 12.0
