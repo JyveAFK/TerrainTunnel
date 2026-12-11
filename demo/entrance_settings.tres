@@ -1,0 +1,10 @@
+[gd_resource type="Resource" script_class="TunnelSettings" format=3]
+
+[ext_resource type="Script" path="res://addons/mega_tunnel/tunnel_settings.gd" id="1_y5hnn"]
+
+[resource]
+script = ExtResource("1_y5hnn")
+seed = 7
+extent_radius = 5200.0
+extent_centre = Vector2(0, -6500)
+shaft_spacing = 0.0
