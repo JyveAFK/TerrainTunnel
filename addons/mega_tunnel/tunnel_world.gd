@@ -1,14 +1,17 @@
 class_name TunnelWorld
 extends Node3D
-## Streams the tunnel network around a target (usually the camera): rock chunks with finer
-## detail close by, the river, and the biome props.
+## Streams the tunnel network around a target (usually the camera): the terraced tunnel
+## sections, the cave-field chunks at junctions and entrances, the river, and the biome
+## props.
 ##
-## Chunks: cubes keyed Vector4i(level, x, y, z); level 0 is `root_size` wide and every level
-## halves it, down to `max_lod`. Only chunks the cave surface passes through are made. They
-## are built on worker threads (WorkerThreadPool) and added a few per frame. An old chunk
-## stays on screen until everything replacing it is built, so there are no holes and no
-## double draws; chunks nobody wants any more are freed (a small number are kept hidden in
-## case you turn back).
+## Most of every tunnel is drawn as terraced sections (TunnelSections, TunnelSectionMesher).
+## The cave field (TunnelField) only draws what they don't: junction caverns, forks, side
+## tunnel mouths, entrance mouths and dead ends, as chunks: cubes keyed Vector4i(level, x, y,
+## z); level 0 is `root_size` wide and every level halves it, down to `max_lod`. Only chunks
+## that surface passes through are made. They are built on worker threads (WorkerThreadPool)
+## and added a few per frame. An old chunk stays on screen until everything replacing it is
+## built, so there are no holes and no double draws; chunks nobody wants any more are freed
+## (a small number are kept hidden in case you turn back).
 
 signal progress(done: int, total: int)
 
@@ -46,6 +49,9 @@ signal progress(done: int, total: int)
 @export_group("Look")
 ## Rock material. Empty = the built-in layered strata shader (shaders/tunnel_rock.gdshader).
 @export var rock_material: Material
+## Material of the structural ribs and floor plates where terraced sections meet junction
+## caverns and entrances. Empty = plain concrete grey.
+@export var rib_material: Material
 ## River material. Empty = the NoiseTerrain water shader.
 @export var water_material: Material
 @export var water: bool = true
@@ -104,6 +110,10 @@ var _build_ms_total := 0.0
 var _entrances: Array = []
 var _y_band := Vector2.ZERO
 var _last_view_dir := Vector3.FORWARD
+var _sections: TunnelSections
+var _rib_mat: Material
+var _shaft_nodes: Array[Node3D] = []
+var _covered := {}          # key -> true when terraced sections draw all of the chunk
 var _select_task := -1        # WorkerThreadPool task working out the wanted chunks, or -1
 var _select_wanted: Dictionary = {}
 var _select_pos := Vector3.ZERO
@@ -115,6 +125,10 @@ func _ready() -> void:
 	settings.prepare()
 	network = TunnelNetwork.new(settings)
 	_make_materials()
+	_sections = TunnelSections.new()
+	_sections.name = "Sections"
+	add_child(_sections)
+	_sections.setup(self, settings, _rock_mat, _rib_mat)
 	if water:
 		_water = TunnelWater.new()
 		_water.name = "River"
@@ -133,7 +147,7 @@ func _ready() -> void:
 ## The heights chunks are looked for in: the network's band, stretched to take in every
 ## entrance tunnel.
 func _update_band() -> void:
-	var top := settings.base_height + settings.height_range + settings.main_radius * (1.0 + settings.radius_variation) * settings.chamber_scale + settings.roof_thickness + 80.0
+	var top := settings.base_height + settings.height_range + settings.main_radius * (1.0 + settings.radius_variation) * settings.chamber_scale + 80.0
 	var bottom := settings.base_height - settings.height_range - settings.main_radius * 1.6 - 80.0
 	if network != null:
 		for o in network.get_openings():
@@ -150,6 +164,8 @@ func _exit_tree() -> void:
 		if _running[key] >= 0:
 			WorkerThreadPool.wait_for_task_completion(_running[key])
 	_running.clear()
+	if _sections != null:
+		_sections.shutdown()
 	if _props != null:
 		_props.shutdown()
 
@@ -189,8 +205,8 @@ func regenerate() -> void:
 
 func _invalidate() -> void:
 	_finish_select_task(false)
-	for key in _chunks.keys():
-		var node = _chunks[key]
+	for key: Vector4i in _chunks.keys():
+		var node: MeshInstance3D = _chunks[key]
 		if node != null:
 			node.queue_free()
 	_chunks.clear()
@@ -199,8 +215,12 @@ func _invalidate() -> void:
 	_queue.clear()
 	_candidates.clear()
 	_candidate_grads.clear()
+	_covered.clear()
 	_select_at = Vector3(INF, INF, INF)
 	_select_field = null
+	if _sections != null:
+		_sections.clear()
+		_push_shafts()
 	if _water != null:
 		_water.clear()
 	if _props != null:
@@ -220,16 +240,27 @@ func get_target_position() -> Vector3:
 
 ## Signed distance to the rock at a local position (negative = inside the caves).
 func get_distance(p: Vector3) -> float:
-	var box := AABB(p, Vector3.ZERO).grow(4.0)
 	network.ensure(p, 10.0)
+	var hit := _sections.profile_at(p) if _sections != null else {}
+	if not hit.is_empty():
+		return (hit.profile as TunnelProfile).distance(hit.plane)
+	var box := AABB(p, Vector3.ZERO).grow(4.0)
 	var f := TunnelField.new(settings, network.edges_near(box), network.openings_near(box), p, false)
 	return f.distance(p)
 
 
 ## The ground (or water) height below a local position, or NAN if p is in rock.
 func get_floor_height(p: Vector3, max_drop: float = 400.0) -> float:
-	var box := AABB(p - Vector3(0, max_drop, 0), Vector3(0, max_drop, 0)).grow(4.0)
 	network.ensure(p, 10.0)
+	var hit := _sections.profile_at(p) if _sections != null else {}
+	if not hit.is_empty():
+		var pr: TunnelProfile = hit.profile
+		var plane: Vector2 = hit.plane
+		var fy := pr.floor_y(plane.x)
+		if is_nan(fy) or plane.y < fy or plane.y - fy > max_drop:
+			return NAN
+		return pr.centre.y + maxf(fy, -pr.fd - settings.water_below_floor)
+	var box := AABB(p - Vector3(0, max_drop, 0), Vector3(0, max_drop, 0)).grow(4.0)
 	var f := TunnelField.new(settings, network.edges_near(box), network.openings_near(box), p, false)
 	var d := f.distance(p)
 	if d > 0.0:
@@ -249,41 +280,115 @@ func get_floor_height(p: Vector3, max_drop: float = 400.0) -> float:
 
 ## Where we are: the nearest tunnel, its kind, distance along it and the biome weights.
 func describe(p: Vector3) -> Dictionary:
-	var box := AABB(p, Vector3.ZERO).grow(4.0)
 	network.ensure(p, 10.0)
-	var edges := network.edges_near(box)
-	var f := TunnelField.new(settings, edges, network.openings_near(box), p, false)
-	var d := f.probe(p)
-	if f.info_edge < 0:
-		return {"distance": d}
-	var e: TunnelEdge = edges[f.info_edge]
-	var w := e.biome_weights(f.info_s)
+	var e: TunnelEdge = null
+	var along := 0.0
+	var across := 0.0
+	var above := 0.0
+	var d := 0.0
+	var where := "cave field"
+	var hit := _sections.profile_at(p) if _sections != null else {}
+	if not hit.is_empty():
+		var pr: TunnelProfile = hit.profile
+		var plane: Vector2 = hit.plane
+		e = hit.edge
+		along = hit.along
+		across = plane.x
+		var fy := pr.floor_y(plane.x)
+		above = plane.y - fy if not is_nan(fy) else 0.0
+		d = pr.distance(plane)
+		where = "terraces"
+		var sh := pr.shelf_at(plane.x)
+		if sh.x >= 0.0:
+			where = "terrace %d %s" % [int(sh.y), "left" if sh.x == 0.0 else "right"]
+	else:
+		var box := AABB(p, Vector3.ZERO).grow(4.0)
+		var edges := network.edges_near(box)
+		var f := TunnelField.new(settings, edges, network.openings_near(box), p, false)
+		d = f.probe(p)
+		if f.info_edge < 0:
+			return {"distance": d}
+		e = edges[f.info_edge]
+		along = f.info_s
+		across = f.info_u
+		above = f.info_hf
+	var w := e.biome_weights(along)
 	var best := 0
 	for b in w.size():
 		if w[b] > w[best]:
 			best = b
 	return {"distance": d, "edge": e, "kind": ["main", "side", "cavern", "entrance"][e.kind],
-		"along": f.info_s, "across": f.info_u, "above_floor": f.info_hf, "weights": w,
-		"biome": TunnelSettings.BIOME_NAMES[best], "urban": e.urban(f.info_s)}
+		"along": along, "across": across, "above_floor": above, "weights": w, "where": where,
+		"biome": TunnelSettings.BIOME_NAMES[best], "urban": e.urban(along)}
 
 
-## A good place to start: the middle of the floor of the cavern nearest the origin, a few
-## metres up, and the direction of one of its tunnels.
+## A good place to start: on the river bank of the main tunnel nearest the origin, a few
+## metres up, looking along it.
 func find_start(height_above_floor: float = 30.0) -> Transform3D:
 	network.ensure(Vector3.ZERO, settings.region_size * 2.0)
 	var best: TunnelEdge = null
 	for e in network.all_edges():
 		var te: TunnelEdge = e
-		if te.kind == TunnelEdge.Kind.MAIN and (best == null or te.points[0].length() < best.points[0].length()):
+		if te.kind == TunnelEdge.Kind.MAIN and not te.sweeps.is_empty() and (best == null or te.points[0].length() < best.points[0].length()):
 			best = te
 	if best == null:
 		return Transform3D(Basis(), Vector3(0, settings.base_height, 0))
-	var at := minf(best.length * 0.5, 900.0)
-	var p := best.point_at(at)
-	var y := best.floor_height_at(at) + height_above_floor
+	var iv := best.sweeps[0]
+	var at := clampf(iv.x + 600.0, iv.x, (iv.x + iv.y) * 0.5)
+	var pr := TunnelProfile.make(best, settings, at)
+	var x := pr.ch + 2.0 + settings.road_width + 6.0
+	var pos := pr.to_world(Vector2(x, pr.floor_y(x) + height_above_floor))
 	var dir := best.dir_at(at)
-	var pos := Vector3(p.x, y, p.z) + best.right_at(at) * (settings.channel_half_width * 2.5)
 	return Transform3D(Basis.looking_at(Vector3(dir.x, 0.0, dir.z).normalized(), Vector3.UP), pos)
+
+
+# ------------------------------------------------------------------ shafts
+
+## Registers a skylight shaft (TunnelShaft calls this): its hole is cut in the ceiling of
+## the section under it.
+func add_shaft(shaft: Node3D) -> void:
+	if not _shaft_nodes.has(shaft):
+		_shaft_nodes.append(shaft)
+	_push_shafts()
+
+
+func remove_shaft(shaft: Node3D) -> void:
+	_shaft_nodes.erase(shaft)
+	_push_shafts()
+
+
+func _push_shafts() -> void:
+	if _sections == null:
+		return
+	var list := PackedVector4Array()
+	for n in _shaft_nodes:
+		if is_instance_valid(n) and n.is_inside_tree():
+			var hole: Vector4 = n.call("get_hole", self)
+			if hole.z > 0.0:
+				list.append(hole)
+	_sections.set_shafts(list)
+	push_cutouts()
+
+
+## Where the ceiling is straight above or below a local point (its height), or NAN if no
+## terraced section's ceiling is there.
+func get_ceiling_height(p: Vector3) -> float:
+	network.ensure(p, 10.0)
+	var best := NAN
+	for e in network.edges_near(AABB(p - Vector3(0, 3000, 0), Vector3(0, 6000, 0)).grow(10.0)):
+		var edge: TunnelEdge = e
+		if edge.sweeps.is_empty():
+			continue
+		var flat := Vector3(p.x, edge.point_at(edge.project(p).x).y, p.z)
+		var pr := edge.project(flat)
+		if edge.sweep_index(pr.x) < 0 or pr.y > edge.value_at(edge.radius, pr.x) * 1.1:
+			continue
+		var prof := TunnelProfile.make(edge, settings, pr.x)
+		var q := prof.to_plane(flat)
+		var ry := prof.roof_y(q.x)
+		if not is_nan(ry) and (is_nan(best) or prof.centre.y + ry > best):
+			best = prof.centre.y + ry
+	return best
 
 
 func get_chunk_count() -> int:
@@ -302,7 +407,14 @@ func get_average_build_ms() -> float:
 	return _build_ms_total / maxf(float(_built_count), 1.0)
 
 
+## Cave-field chunk jobs running now (TunnelSections shares the job limit with them).
+func get_chunk_jobs_running() -> int:
+	return _running.size()
+
+
 func is_loading() -> bool:
+	if _sections != null and _sections.is_loading():
+		return true
 	return _select_at.x == INF or _select_task >= 0 or not _queue.is_empty() or not _running.is_empty()
 
 
@@ -324,6 +436,7 @@ func _process(_delta: float) -> void:
 	if network.revision != _candidate_rev and _select_task < 0:
 		_candidates.clear()
 		_candidate_grads.clear()
+		_covered.clear()
 		_candidate_rev = network.revision
 		_select_at = Vector3(INF, INF, INF)
 	if _last_pos.x != INF and _delta > 0.0:
@@ -344,6 +457,8 @@ func _process(_delta: float) -> void:
 		_select(pos)
 	_start_jobs()
 	_collect()
+	if _sections != null:
+		_sections.update(pos, _last_view_dir)
 	if _water != null:
 		_water.update(pos)
 	if _props != null:
@@ -411,9 +526,18 @@ func get_stats() -> Dictionary:
 		wanted[key.x] += 1
 		if _chunks.has(key):
 			wanted_built[key.x] += 1
-	return {"finest_now": _finest, "speed": snappedf(_speed, 0.1), "shown_per_lod": per_lod, "empty_shown": empty, "wanted_per_lod": wanted, "wanted_built_per_lod": wanted_built, "built_per_lod": _built_per_lod.slice(0, max_lod + 1), "select_ms": _select_ms, "select_ms_max": _select_ms_max, "apply_ms_max": snappedf(_apply_ms_max, 0.01),
+	var out := {"finest_now": _finest, "speed": snappedf(_speed, 0.1), "shown_per_lod": per_lod, "empty_shown": empty, "wanted_per_lod": wanted, "wanted_built_per_lod": wanted_built, "built_per_lod": _built_per_lod.slice(0, max_lod + 1), "select_ms": _select_ms, "select_ms_max": _select_ms_max, "apply_ms_max": snappedf(_apply_ms_max, 0.01),
 		"select_evals": _select_evals, "candidates_cached": _candidates.size(), "kept": _chunks.size() - _shown.size(),
 		"water_tiles": _water.get_tile_count() if _water != null else 0, "prop_tiles": _props.get_tile_count() if _props != null else 0}
+	if _sections != null:
+		out.merge(_sections.get_stats())
+	return out
+
+
+## Level of detail on screen and wanted for the terraced section at distance `at` along
+## `edge` (see TunnelSections.lod_at).
+func section_lod_at(edge: TunnelEdge, at: float) -> Vector2i:
+	return _sections.lod_at(edge, at) if _sections != null else Vector2i(-1, -1)
 
 
 ## Works out the wanted chunks round pos: on a worker thread (the surface tests take a few
@@ -517,8 +641,20 @@ func _tier(key: Vector4i, shown_below: Dictionary) -> int:
 
 
 func _is_candidate(key: Vector4i, field: TunnelField) -> bool:
-	var d = _candidates.get(key)
-	if d == null:
+	var cov: bool
+	if _covered.has(key):
+		cov = _covered[key]
+	else:
+		var cbox := _chunk_box(key)
+		cov = field.chunk_covered(cbox.get_center(), cbox.size.x * 0.866 + 2.0)
+		_covered[key] = cov
+		_select_evals += 1
+	if cov:
+		return false
+	var d: float
+	if _candidates.has(key):
+		d = _candidates[key]
+	else:
 		var box := _chunk_box(key)
 		d = field.distance(box.get_center())
 		_candidates[key] = d
@@ -538,8 +674,10 @@ func _is_candidate(key: Vector4i, field: TunnelField) -> bool:
 	if size > 160.0 and d < 0.0:
 		# Big chunks in the air: the walls curve round them, so check the corners instead.
 		# Every point of the cube is within a quarter-cube's half diagonal of a corner.
-		var hit = _candidate_grads.get(key)
-		if hit == null:
+		var hit: bool
+		if _candidate_grads.has(key):
+			hit = _candidate_grads[key]
+		else:
 			var box := _chunk_box(key)
 			var reach := size * 0.433 * 1.3 + 4.0
 			hit = false
@@ -555,13 +693,14 @@ func _is_candidate(key: Vector4i, field: TunnelField) -> bool:
 	# Treat the surface as flat and see if it can reach the cube. Safe in the rock (tunnel
 	# walls curve away from there) and for small chunks; big chunks in the air are kept, as
 	# the walls curve round them.
-	var g = _candidate_grads.get(key)
-	if g == null:
+	var gv: Vector3
+	if _candidate_grads.has(key):
+		gv = _candidate_grads[key]
+	else:
 		var c := _chunk_box(key).get_center()
-		g = field.gradient(c, size * 0.25).normalized()
-		_candidate_grads[key] = g
+		gv = field.gradient(c, size * 0.25).normalized()
+		_candidate_grads[key] = gv
 		_select_evals += 4
-	var gv: Vector3 = g
 	var extent := size * 0.5 * (absf(gv.x) + absf(gv.y) + absf(gv.z))
 	return ad <= extent * 1.2 + 3.0
 
@@ -597,7 +736,9 @@ func _start_jobs() -> void:
 			if float(Time.get_ticks_usec() - start) >= main_thread_budget_ms * 1000.0:
 				break
 		return
-	var limit := max_jobs if max_jobs > 0 else clampi(OS.get_processor_count() - 2, 1, 6)
+	var total := max_jobs if max_jobs > 0 else clampi(OS.get_processor_count() - 2, 1, 6)
+	# Shared with the terraced sections: each side keeps at least one job.
+	var limit := maxi(1, total - (_sections.get_running_count() if _sections != null else 0))
 	while _running.size() < limit and not _queue.is_empty():
 		var key: Vector4i = _queue.pop_back()
 		_running[key] = WorkerThreadPool.add_task(_build.bind(key, _job_edges(key), _job_openings(key)), false, "Tunnel chunk")
@@ -779,9 +920,9 @@ func _set_shown(key: Vector4i, on: bool) -> void:
 		_shown[key] = true
 	else:
 		_shown.erase(key)
-	var node = _chunks.get(key)
+	var node: MeshInstance3D = _chunks.get(key)
 	if node != null:
-		(node as MeshInstance3D).visible = on
+		node.visible = on
 
 
 ## Frees hidden chunks nobody wants, beyond the few kept for turning back.
@@ -793,9 +934,9 @@ func _trim() -> void:
 	if spare.size() <= keep_chunks:
 		return
 	var pos := _select_at
-	spare.sort_custom(func(a, b): return _chunk_box(a).get_center().distance_squared_to(pos) < _chunk_box(b).get_center().distance_squared_to(pos))
+	spare.sort_custom(func(a: Vector4i, b: Vector4i) -> bool: return _chunk_box(a).get_center().distance_squared_to(pos) < _chunk_box(b).get_center().distance_squared_to(pos))
 	for i in range(keep_chunks, spare.size()):
-		var node = _chunks[spare[i]]
+		var node: MeshInstance3D = _chunks[spare[i]]
 		if node != null:
 			node.queue_free()
 		_chunks.erase(spare[i])
@@ -829,6 +970,14 @@ func _make_materials() -> void:
 		sm.set_shader_parameter("channel_half_width", settings.channel_half_width)
 		sm.set_shader_parameter("pool_widening", settings.pool_widening)
 		sm.set_shader_parameter("field_seed", settings.seed)
+		sm.set_shader_parameter("road_width", settings.road_width)
+	_rib_mat = rib_material
+	if _rib_mat == null:
+		var rm := StandardMaterial3D.new()
+		rm.albedo_color = Color(0.36, 0.35, 0.34)
+		rm.metallic = 0.35
+		rm.roughness = 0.55
+		_rib_mat = rm
 	_water_mat = water_material
 	if _water_mat == null and water:
 		var w := ShaderMaterial.new()
@@ -837,8 +986,9 @@ func _make_materials() -> void:
 		_water_mat = w
 
 
-## Fills the cutout uniforms (see shaders/tunnel_cutout.gdshaderinc) on these materials
-## and on cutout_materials, from every entrance's mouth.
+## Fills the cutout uniforms (see shaders/tunnel_cutout.gdshaderinc) on these materials,
+## on cutout_materials and on every entrance's and shaft's host_materials: a cut for each
+## tunnel mouth and each skylight shaft (8 at most).
 func push_cutouts(materials: Array = []) -> void:
 	var inverses: Array[Projection] = []
 	var sizes := PackedVector4Array()
@@ -847,13 +997,28 @@ func push_cutouts(materials: Array = []) -> void:
 		var xf := global_transform * op.xf
 		inverses.append(Projection(xf.affine_inverse()))
 		sizes.append(Vector4(op.cut_radius, op.cut_depth, op.bulge + 2.0, 0.0))
-		if inverses.size() >= 8:
-			break
+	for n in _shaft_nodes:
+		if not is_instance_valid(n) or not n.is_inside_tree():
+			continue
+		var cut: Vector4 = n.call("get_cut")
+		# Mouth space: +Z straight up out of the host's ground, at the top of the shaft.
+		var xf := Transform3D(Basis(Vector3.RIGHT, Vector3.FORWARD, Vector3.UP), n.global_position)
+		inverses.append(Projection(xf.affine_inverse()))
+		sizes.append(cut)
+	var count := mini(inverses.size(), 8)
+	inverses.resize(count)
+	sizes.resize(count)
 	while inverses.size() < 8:
 		inverses.append(Projection.IDENTITY)
 		sizes.append(Vector4.ZERO)
 	var all: Array = cutout_materials.duplicate()
-	for m in materials:
+	var hosts: Array = materials.duplicate()
+	for n in _entrances + _shaft_nodes:
+		if is_instance_valid(n):
+			var hm: Variant = n.get("host_materials")
+			if hm is Array:
+				hosts.append_array(hm)
+	for m in hosts:
 		if m != null and not all.has(m):
 			all.append(m)
 	for m in all:
@@ -862,7 +1027,11 @@ func push_cutouts(materials: Array = []) -> void:
 			continue
 		sm.set_shader_parameter("tunnel_cut_inverse", inverses)
 		sm.set_shader_parameter("tunnel_cut_size", sizes)
-		sm.set_shader_parameter("tunnel_cut_count", mini(network.get_openings().size(), 8))
+		sm.set_shader_parameter("tunnel_cut_count", count)
+
+
+func get_rib_material() -> Material:
+	return _rib_mat
 
 
 func get_rock_material() -> Material:

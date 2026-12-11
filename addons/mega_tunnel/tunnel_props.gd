@@ -9,15 +9,20 @@ extends Node3D
 ## - pools: reeds round the water, rocks;
 ## - bare rock: boulders and stalagmite spires.
 ##
-## Placed in tiles along each tunnel (TILE metres long) on worker threads, as one
-## MultiMeshInstance3D per mesh per tile, with visibility ranges. Every prop is set on the
-## real floor (found in the field) and skipped where there is no flat floor or no headroom.
+## Buildings stand on the terraces in rows facing the river, kept off the roads along the
+## terraces' front edges: city blocks low down, houses higher up, cottages near the top.
+## Bridges cross the river in towns and industry, and lamps line the town roads.
+##
+## Placed in tiles along each tunnel's terraced stretches (TILE metres long) on worker
+## threads, as one MultiMeshInstance3D per mesh per tile, with visibility ranges. Every prop
+## is set on the terrace under it (TunnelProfile) and skipped where it would hang over a
+## riser, sit in the river or lack headroom.
 
 const TILE := 200.0
 
-enum Cat { COTTAGE, HOUSE, BLOCK, WAREHOUSE, TANKS, STACK, FARMHOUSE, BARN, SILO, SHED, TREE, CONIFER, BUSH, ROCK, SPIRE, REEDS, LAMP }
+enum Cat { COTTAGE, HOUSE, BLOCK, WAREHOUSE, TANKS, STACK, FARMHOUSE, BARN, SILO, SHED, TREE, CONIFER, BUSH, ROCK, SPIRE, REEDS, LAMP, BRIDGE }
 ## Furthest each kind is drawn (metres).
-const RANGES := [2600.0, 3000.0, 4200.0, 4200.0, 3500.0, 5000.0, 2500.0, 3000.0, 3000.0, 1800.0, 1600.0, 1600.0, 800.0, 1500.0, 3500.0, 500.0, 900.0]
+const RANGES: Array[float] = [2600.0, 3000.0, 4200.0, 4200.0, 3500.0, 5000.0, 2500.0, 3000.0, 3000.0, 1800.0, 1600.0, 1600.0, 800.0, 1500.0, 3500.0, 500.0, 900.0, 4000.0]
 
 var _world: TunnelWorld
 var _settings: TunnelSettings
@@ -121,6 +126,7 @@ func _build_library() -> void:
 	_meshes[Cat.SPIRE] = _pick(_set.spires, [I.spire(1), I.spire(2), I.spire(3)])
 	_meshes[Cat.REEDS] = _pick(_set.reeds, [I.reeds(1), I.reeds(2)])
 	_meshes[Cat.LAMP] = _pick(_set.park_lamps, [I.park_lamp()])
+	_meshes[Cat.BRIDGE] = _pick(_set.bridges, [I.bridge(1), I.bridge(2)])
 
 
 # ------------------------------------------------------------------ streaming
@@ -140,8 +146,17 @@ func update(pos: Vector3) -> void:
 		var edge: TunnelEdge = e
 		if edge.kind == TunnelEdge.Kind.NODE:
 			continue
+		if edge.sweeps.is_empty():
+			continue
 		var count := ceili(edge.length / TILE)
 		for t in count:
+			var t0 := float(t) * TILE
+			var on_sweep := false
+			for iv in edge.sweeps:
+				if iv.x < t0 + TILE and iv.y > t0:
+					on_sweep = true
+			if not on_sweep:
+				continue
 			var mid := edge.point_at((float(t) + 0.5) * TILE)
 			if mid.distance_to(pos) > reach + TILE * 0.5:
 				continue
@@ -169,7 +184,7 @@ func _start_jobs(pos: Vector3) -> void:
 			todo.append(key)
 	if todo.is_empty():
 		return
-	todo.sort_custom(func(a, b):
+	todo.sort_custom(func(a: Vector3i, b: Vector3i) -> bool:
 		var ea: TunnelEdge = _wanted[a]
 		var eb: TunnelEdge = _wanted[b]
 		return ea.point_at((float(a.y) + 0.5) * TILE).distance_squared_to(pos) < eb.point_at((float(b.y) + 0.5) * TILE).distance_squared_to(pos))
@@ -177,18 +192,15 @@ func _start_jobs(pos: Vector3) -> void:
 		var edge: TunnelEdge = _wanted[key]
 		var s0 := float(key.y) * TILE
 		var s1 := minf(s0 + TILE, edge.length)
-		var box := AABB(edge.point_at(s0), Vector3.ZERO).expand(edge.point_at(s1)).grow(edge.max_radius + 40.0)
-		var edges := _world.network.edges_near(box)
-		var openings := _world.network.openings_near(box)
 		if limit == 0:
 			_tiles[key] = null
-			_place(key, edge, edges, openings)
+			_place(key, edge)
 			_collect()
 			return # One tile per frame without threads.
 		if _running.size() >= limit:
 			return
 		_tiles[key] = null
-		_running[key] = WorkerThreadPool.add_task(_place.bind(key, edge, edges, openings), false, "Tunnel props")
+		_running[key] = WorkerThreadPool.add_task(_place.bind(key, edge), false, "Tunnel props")
 
 
 func _collect() -> void:
@@ -239,12 +251,12 @@ func _collect() -> void:
 # ------------------------------------------------------------------ placement (worker thread)
 
 class _Placer:
-	var field: TunnelField
 	var edge: TunnelEdge
 	var settings: TunnelSettings
 	var origin: Vector3
 	var buffers := {}
 	var count := 0
+	var _profiles := {}
 
 	func add(cat: int, variant: int, p: Vector3, yaw: float, scale: Vector3, tint: float) -> void:
 		var key := Vector2i(cat, variant)
@@ -257,42 +269,40 @@ class _Placer:
 		buffers[key] = buf
 		count += 1
 
-	## The floor under (along, across), or NAN if there is no flat floor within `tolerance`
-	## of the tunnel's floor level, or less than `headroom` metres of air above it.
-	func ground(along: float, across: float, tolerance: float, headroom: float) -> Vector3:
-		var c := edge.point_at(along)
-		var right := edge.right_at(along)
-		var nominal := c.y - edge.value_at(edge.floor_drop, along)
-		var p := c + right * across
-		p.y = nominal + 3.0
-		var d := field.distance(p)
-		if d > 0.0:
+	## The terraced cross-section at `along` (cached every metre), or null outside the
+	## terraced stretches.
+	func profile(along: float) -> TunnelProfile:
+		if edge.sweep_index(along) < 0:
+			return null
+		var k := roundi(along)
+		var pr: TunnelProfile = _profiles.get(k)
+		if pr == null:
+			pr = TunnelProfile.make(edge, settings, float(k))
+			_profiles[k] = pr
+		return pr
+
+	## The ground under (along, across), or NAN if a footprint `half` metres either side
+	## (across) would not sit on one terrace (clear of its road unless `on_road`), or there is
+	## less than `headroom` metres of air above it.
+	func ground(along: float, across: float, half: float, headroom: float, on_road := false) -> Vector3:
+		var pr := profile(along)
+		if pr == null or not pr.fits(across, half, not on_road):
 			return Vector3(NAN, NAN, NAN)
-		var y := p.y
-		for i in 16:
-			var q := Vector3(p.x, y, p.z)
-			d = field.distance(q)
-			if d > -0.05:
-				break
-			y -= maxf(-d * 0.9, 0.08)
-			if y < nominal - tolerance - 1.0:
+		var y := pr.floor_y(across)
+		if headroom > 0.0:
+			var ry := pr.roof_y(across)
+			if is_nan(ry) or ry - y < headroom:
 				return Vector3(NAN, NAN, NAN)
-		if absf(y - nominal) > tolerance:
-			return Vector3(NAN, NAN, NAN)
-		if headroom > 0.0 and field.distance(Vector3(p.x, y + headroom, p.z)) > -1.0:
-			return Vector3(NAN, NAN, NAN)
-		return Vector3(p.x, y, p.z)
+		return pr.to_world(Vector2(across, y))
 
 
-func _place(key: Vector3i, edge: TunnelEdge, edges: Array, openings: Array) -> void:
+func _place(key: Vector3i, edge: TunnelEdge) -> void:
 	if _closing:
 		return
 	var s0 := float(key.y) * TILE
 	var s1 := minf(s0 + TILE, edge.length)
 	var origin := edge.point_at(s0)
-	var mid := edge.point_at((s0 + s1) * 0.5)
 	var pl := _Placer.new()
-	pl.field = TunnelField.new(_settings, edges, openings, mid, true)
 	pl.edge = edge
 	pl.settings = _settings
 	pl.origin = origin
@@ -302,6 +312,7 @@ func _place(key: Vector3i, edge: TunnelEdge, edges: Array, openings: Array) -> v
 	_industrial(pl, rng, s0, s1)
 	_nature(pl, rng, s0, s1)
 	_farmland(pl, rng, s0, s1)
+	_bridges(pl, s0, s1)
 	var result := {"key": key, "origin": origin, "buffers": pl.buffers}
 	_mutex.lock()
 	_results.append(result)
@@ -319,6 +330,12 @@ func _biome_at(edge: TunnelEdge, at: float, r: float) -> int:
 	return TunnelSettings.BARE
 
 
+## Out to the feet of the walls (the wider side), 0 outside the terraced stretches.
+func _half_width(pl: _Placer, at: float) -> float:
+	var pr := pl.profile(at)
+	return maxf(pr.foot[0].x, pr.foot[1].x) if pr != null else 0.0
+
+
 func _channel(edge: TunnelEdge, at: float) -> float:
 	return edge.value_at(edge.channel, at)
 
@@ -334,76 +351,121 @@ func _cross_street(edge: TunnelEdge, at: float, half: float) -> bool:
 	return absf(a - 60.0) < 4.5 + half
 
 
+## The usable stretch of each terrace across (from its front, behind the road, to just
+## short of its riser): [side sign, terrace, from, to] for every terrace of the profile.
+func _terrace_bands(pr: TunnelProfile, margin: float) -> Array[Vector4]:
+	var out: Array[Vector4] = []
+	for side in 2:
+		var sign := 1.0 if side == 1 else -1.0
+		var x0 := pr.shelf_x0[side]
+		for k in x0.size():
+			var a := x0[k] + (_settings.road_width + 3.0 if pr.shelf_road[side][k] > 0.5 else 2.0) + margin
+			var b := (pr.riser_x0[side][k] if k < x0.size() - 1 else pr.foot[side].x) - margin
+			if b > a:
+				out.append(Vector4(sign, float(k), a, b))
+	return out
+
+
 func _residential(pl: _Placer, rng: RandomNumberGenerator, s0: float, s1: float) -> void:
 	var edge := pl.edge
 	var dens := _set.building_density
-	for side in [-1.0, 1.0]:
-		var at := s0 + rng.randf_range(0.0, 8.0)
-		while at < s1:
-			var urban := edge.urban(at)
-			var front := lerpf(24.0, 18.0, urban) if urban < 0.66 else 30.0
-			var step := front * rng.randf_range(0.9, 1.15)
-			if _biome_at(edge, at, rng.randf()) != TunnelSettings.RESIDENTIAL or _cross_street(edge, at, front * 0.5):
-				at += step
+	var at := s0 + rng.randf_range(0.0, 8.0)
+	while at < s1:
+		var urban := edge.urban(at)
+		var front := lerpf(24.0, 18.0, urban) if urban < 0.66 else 30.0
+		var step := front * rng.randf_range(0.9, 1.15)
+		var pr := pl.profile(at)
+		if pr == null or _cross_street(edge, at, front * 0.5):
+			at += step
+			continue
+		# Lamps along the town roads.
+		for side in 2:
+			var sign := 1.0 if side == 1 else -1.0
+			for k in pr.shelf_x0[side].size():
+				if pr.shelf_road[side][k] > 0.5 and _biome_at(edge, at, rng.randf()) == TunnelSettings.RESIDENTIAL and rng.randf() < 0.5:
+					var g := pl.ground(at, sign * (pr.shelf_x0[side][k] + 1.0), 0.4, 6.0, true)
+					if not is_nan(g.x):
+						pl.add(Cat.LAMP, 0, g, _facing_river(edge, at, sign), Vector3.ONE, 1.0)
+		for band in _terrace_bands(pr, 1.0):
+			if _biome_at(edge, at, rng.randf()) != TunnelSettings.RESIDENTIAL:
 				continue
-			var ch := _channel(edge, at)
-			var half := edge.floor_half_width_at(at) - 18.0
-			var across := ch + 22.0
+			var side := band.x
+			var level := int(band.y)
+			var across := band.z
 			var row := 0
-			while across < half:
+			while across < band.w:
+				# Cities low down, houses higher, cottages near the top.
 				var cat := Cat.COTTAGE
 				var fill := 0.55
 				var depth := 18.0
-				if urban > 0.66:
+				var up := float(level) / maxf(float(pr.shelf_x0[0 if side < 0.0 else 1].size() - 1), 1.0)
+				var u := urban - up * 0.45
+				if u > 0.6:
 					cat = Cat.BLOCK
 					fill = 0.92
 					depth = 26.0
-				elif urban > 0.33:
+				elif u > 0.25:
 					cat = Cat.HOUSE
 					fill = 0.82
 					depth = 20.0
-				# Cities thin out to houses towards the walls, villages to nothing.
-				if cat == Cat.BLOCK and row >= 3:
-					cat = Cat.HOUSE
-					depth = 20.0
+				if across + depth > band.w:
+					break
 				if rng.randf() < fill * dens:
-					var g := pl.ground(at, across * side, 1.6, 34.0 if cat == Cat.BLOCK else 14.0)
+					var g := pl.ground(at, (across + depth * 0.5) * side, depth * 0.45, 34.0 if cat == Cat.BLOCK else 14.0)
 					if not is_nan(g.x):
 						var variant: int = rng.randi() % (_meshes[cat] as Array).size()
-						var yaw := _facing_river(edge, at, side) + rng.randf_range(-0.06, 0.06)
+						var yaw := _facing_river(edge, at, side) + rng.randf_range(-0.04, 0.04)
 						var sy := 1.0
 						if cat == Cat.BLOCK:
-							sy = lerpf(0.8, 2.2, clampf((urban - 0.66) * 3.0, 0.0, 1.0)) * rng.randf_range(0.8, 1.2) * lerpf(1.0, 0.6, float(row) / 3.0)
+							sy = lerpf(0.8, 2.2, clampf((u - 0.6) * 3.0, 0.0, 1.0)) * rng.randf_range(0.8, 1.2) * lerpf(1.0, 0.7, float(row) / 3.0)
 						pl.add(cat, variant, g - Vector3(0, 0.3, 0), yaw, Vector3(1.0, sy, 1.0), rng.randf_range(0.85, 1.08))
-				across += depth * rng.randf_range(1.0, 1.25)
+				across += depth * rng.randf_range(1.05, 1.25)
 				row += 1
-				if cat == Cat.COTTAGE and row >= 3:
-					break
-			at += step
+		at += step
 
 
 func _industrial(pl: _Placer, rng: RandomNumberGenerator, s0: float, s1: float) -> void:
 	var edge := pl.edge
-	for side in [-1.0, 1.0]:
-		var at := s0 + rng.randf_range(0.0, 10.0)
-		while at < s1:
-			var step := rng.randf_range(42.0, 58.0)
+	var at := s0 + rng.randf_range(0.0, 10.0)
+	while at < s1:
+		var step := rng.randf_range(42.0, 58.0)
+		var pr := pl.profile(at)
+		if pr == null:
+			at += step
+			continue
+		for band in _terrace_bands(pr, 2.0):
 			if _biome_at(edge, at, rng.randf()) != TunnelSettings.INDUSTRIAL:
-				at += step
 				continue
-			var ch := _channel(edge, at)
-			var half := edge.floor_half_width_at(at) - 25.0
-			var across := ch + 34.0
-			while across < half:
+			var side := band.x
+			var across := band.z
+			while across + 30.0 < band.w:
 				var r := rng.randf()
 				var cat := Cat.WAREHOUSE if r < 0.55 else (Cat.TANKS if r < 0.82 else Cat.STACK)
 				if rng.randf() < 0.85 * _set.building_density:
-					var g := pl.ground(at, across * side, 1.8, 62.0 if cat == Cat.STACK else 18.0)
+					var g := pl.ground(at, (across + 15.0) * side, 14.0, 62.0 if cat == Cat.STACK else 18.0)
 					if not is_nan(g.x):
 						var yaw := _facing_river(edge, at, side) + (PI * 0.5 if rng.randf() < 0.3 else 0.0)
 						pl.add(cat, rng.randi() % _meshes[cat].size(), g - Vector3(0, 0.3, 0), yaw, Vector3.ONE, rng.randf_range(0.85, 1.05))
 				across += rng.randf_range(44.0, 56.0)
-			at += step
+		at += step
+
+
+## Bridges over the river in towns and industry, about every bridge_spacing metres.
+func _bridges(pl: _Placer, s0: float, s1: float) -> void:
+	var edge := pl.edge
+	var spacing := maxf(_settings.bridge_spacing, 60.0)
+	var k := floori(s0 / spacing)
+	while float(k) * spacing < s1:
+		var at := (float(k) + 0.3 + 0.4 * _settings.h01(edge.id & 0xFFFF, k, 330)) * spacing
+		k += 1
+		if at < s0 or at >= s1:
+			continue
+		var pr := pl.profile(at)
+		if pr == null or pr.roads_wanted < 0.45:
+			continue
+		var span := (pr.ch + 2.0) * 2.0 + 14.0
+		var p := pr.to_world(Vector2(0.0, -pr.fd + 0.4))
+		pl.add(Cat.BRIDGE, _settings.hash3(edge.id & 0xFFFF, k, 331) % _meshes[Cat.BRIDGE].size(), p, _facing_river(edge, at, 1.0), Vector3(1.0, 1.0, span), 1.0)
 
 
 func _nature(pl: _Placer, rng: RandomNumberGenerator, s0: float, s1: float) -> void:
@@ -413,7 +475,7 @@ func _nature(pl: _Placer, rng: RandomNumberGenerator, s0: float, s1: float) -> v
 	var at := s0 + grid * 0.5
 	while at < s1:
 		var ch := _channel(edge, at)
-		var half := edge.floor_half_width_at(at) - 6.0
+		var half := _half_width(pl, at) - 6.0
 		var across := -half + rng.randf_range(0.0, grid)
 		while across < half:
 			var b := _biome_at(edge, at, rng.randf())
@@ -482,7 +544,7 @@ func _farmland(pl: _Placer, rng: RandomNumberGenerator, s0: float, s1: float) ->
 			at += step
 			continue
 		var ch := _channel(edge, at)
-		var half := edge.floor_half_width_at(at) - 6.0
+		var half := _half_width(pl, at) - 6.0
 		var across := -half
 		while across < half:
 			if absf(across) > ch + 8.0 and rng.randf() < w[TunnelSettings.FARMLAND]:
@@ -510,12 +572,12 @@ func _farmland(pl: _Placer, rng: RandomNumberGenerator, s0: float, s1: float) ->
 		var side := 1.0 if _settings.h01(edge.id & 0xFFFF, k, 312) < 0.5 else -1.0
 		var ch := _channel(edge, base)
 		var across := ch + 45.0 + _settings.h01(edge.id & 0xFFFF, k, 313) * 50.0
-		if across > edge.floor_half_width_at(base) - 40.0:
+		if across > _half_width(pl, base) - 40.0:
 			continue
 		var yaw := _facing_river(edge, base, side)
 		var parts := [[Cat.FARMHOUSE, 0.0, 0.0], [Cat.BARN, 24.0, 6.0], [Cat.SILO, 26.0, 22.0], [Cat.SHED, -4.0, 22.0]]
 		for part in parts:
-			var g := pl.ground(base + part[1], (across + part[2]) * side, 2.0, 16.0)
+			var g := pl.ground(base + part[1], (across + part[2]) * side, 7.0, 16.0)
 			if not is_nan(g.x):
 				var cat: int = part[0]
 				pl.add(cat, rng.randi() % _meshes[cat].size(), g - Vector3(0, 0.3, 0), yaw + rng.randf_range(-0.1, 0.1), Vector3.ONE, rng.randf_range(0.9, 1.05))

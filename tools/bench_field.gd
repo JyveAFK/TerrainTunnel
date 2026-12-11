@@ -1,5 +1,5 @@
 extends SceneTree
-## Times the cave field and one chunk build on this machine (single thread):
+## Times the cave field, one chunk build and the terraced sections on this machine (single thread):
 ## godot --headless --path . -s tools/bench_field.gd
 ## Send the printed lines back if asked.
 
@@ -37,4 +37,26 @@ func _init() -> void:
 		t0 = Time.get_ticks_usec()
 		var r := TunnelMesher.build(f2, origin, size, 16)
 		print("[bench] chunk %.0f m: %.1f ms, %d field samples, %d triangles" % [size, float(Time.get_ticks_usec() - t0) / 1000.0, r.get("evals", 0), r.get("triangles", 0)])
+	# Terraced sections: one 64 m piece at each level of detail.
+	var sweep := Vector2.ZERO
+	for e in net.all_edges():
+		var te := e as TunnelEdge
+		if te.kind == TunnelEdge.Kind.MAIN and te.sweeps.size() > 0:
+			edge = te
+			sweep = te.sweeps[0]
+			break
+	if sweep.y > sweep.x:
+		var s0: float = sweep.x + minf(200.0, (sweep.y - sweep.x) * 0.5)
+		var s1: float = minf(s0 + settings.section_length, sweep.y)
+		for lod in settings.section_lod_max + 1:
+			t0 = Time.get_ticks_usec()
+			var sr: Dictionary = TunnelSectionMesher.build(edge, settings, s0, s1, lod, PackedVector4Array(), true, false)
+			print("[bench] section %.0f m lod %d: %.2f ms, %d triangles" % [s1 - s0, lod, float(Time.get_ticks_usec() - t0) / 1000.0, sr.get("triangles", 0)])
+		t0 = Time.get_ticks_usec()
+		for i in 2000:
+			var pr := TunnelProfile.make(edge, settings, s0 + float(i) * 0.03)
+			acc += pr.floor_y(0.0)
+		print("[bench] profile make %.1f us" % [float(Time.get_ticks_usec() - t0) / 2000.0])
+	else:
+		print("[bench] no terraced stretch found near the origin")
 	quit()

@@ -2,7 +2,7 @@
 class_name TunnelSettings
 extends Resource
 ## The recipe for the tunnel network: seed, layout, size and shape of the tunnels, the
-## skylights, the rock and the biomes. Everything that is generated comes only from these
+## terraces, the rock and the biomes. Everything that is generated comes only from these
 ## numbers and a world position, so the same seed always gives the same tunnels.
 ##
 ## Thread-safe after prepare(): worker threads only read it.
@@ -79,14 +79,39 @@ extends Resource
 ## Gentle lumps on the floor (metres), kept small so buildings sit flat.
 @export var floor_noise_amount: float = 0.8
 
-@export_group("Skylights")
-## Average spacing of the shafts up through the ceiling (metres along a tunnel), 0 = none.
-@export var shaft_spacing: float = 750.0
-@export_range(0.0, 1.0) var shaft_chance: float = 0.75
-@export var shaft_radius_min: float = 12.0
-@export var shaft_radius_max: float = 38.0
-## Rock above the ceiling: the shafts open to the sky this many metres above the top of the tunnel.
-@export var roof_thickness: float = 80.0
+@export_group("Terraces")
+## Terraces each side of the river: how many (picked per tunnel and side, between the two).
+@export_range(1, 10) var terrace_count_min: int = 3
+@export_range(1, 10) var terrace_count_max: int = 6
+## Height from the river banks to the top terrace, as a share of the radius.
+@export_range(0.0, 0.9) var terrace_rise: float = 0.42
+## Width of a plain riser between two terraces (metres): small = a sheer step.
+@export var riser_width: float = 3.0
+## Now and then a riser opens out into a ramp this wide (metres) for a road between levels.
+@export var ramp_width: float = 55.0
+@export_range(0.0, 1.0) var ramp_share: float = 0.18
+## How much terrace widths and step heights vary (0 = even).
+@export_range(0.0, 1.0) var terrace_variation: float = 0.6
+## Roads along the front edge of terraces in towns, industry and farmland (metres wide).
+@export var road_width: float = 9.0
+## Terraces flatten out over this distance (metres) before a fork, join or entrance, to meet
+## the junction caverns there.
+@export var terrace_taper: float = 160.0
+## Metres between bridges over the river in towns and industry (about).
+@export var bridge_spacing: float = 420.0
+
+@export_group("Sections")
+## Tunnels are drawn in sections this long (metres), each at its own level of detail.
+@export var section_length: float = 64.0
+## Finest step along a tunnel (metres) and round the ceiling; doubles each level.
+@export var section_step: float = 2.0
+## Distance (metres) out to which sections are drawn at the finest step; each level out
+## doubles it.
+@export var section_lod_near: float = 110.0
+## Coarsest level.
+@export_range(1, 6) var section_lod_max: int = 4
+## How far into a junction cavern the tunnel's own mesh stops (metres past the cavern wall).
+@export var cut_margin: float = 25.0
 
 @export_group("Biomes")
 ## Biomes come in zones along each tunnel, about this long (metres), blending over
@@ -157,6 +182,16 @@ func biome_weight(b: int) -> float:
 		FARMLAND: return weight_farmland
 		POOLS: return weight_pools
 	return 0.0
+
+
+## Smooth 1D value noise in -1..1 from hashes, `x` in knots.
+func vnoise(x: float, salt: int, id: int) -> float:
+	var i := floori(x)
+	var f := x - float(i)
+	f = f * f * (3.0 - 2.0 * f)
+	var a := h01(i, id & 0xFFFF, salt) * 2.0 - 1.0
+	var b := h01(i + 1, id & 0xFFFF, salt) * 2.0 - 1.0
+	return lerpf(a, b, f)
 
 
 # ------------------------------------------------------------------ hashing

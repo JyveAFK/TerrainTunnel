@@ -6,7 +6,7 @@ func _init() -> void:
 	for dir in ["res://addons/mega_tunnel", "res://addons/mega_tunnel/placeholders", "res://addons/mega_tunnel/integrations", "res://demo", "res://tools"]:
 		for f in DirAccess.get_files_at(dir):
 			if f.ends_with(".gd"):
-				var s = load(dir + "/" + f)
+				var s: Resource = load(dir + "/" + f)
 				if s == null or not (s as Script).can_instantiate():
 					print("FAILED: ", dir + "/" + f)
 					bad += 1

@@ -7,7 +7,7 @@ extends RefCounted
 ## Each tunnel is measured from its centreline: the cross-section is a circle with a flat
 ## floor cut across it (rounded where they meet) and a river channel down the middle. The
 ## walls get big lumps and horizontal strata ledges; the floor stays nearly flat. Tunnels,
-## junction caverns, skylight shafts and entrance collars are melted together with a smooth
+## junction caverns and entrance collars are melted together with a smooth
 ## minimum, so forks and joins blend.
 
 var settings: TunnelSettings
@@ -27,8 +27,6 @@ var cell_size := 0.0:
 var _ledge_keep := 1.0
 
 var _guess := PackedInt32Array()
-var _shafts := PackedVector4Array()
-var _shaft_tops := PackedFloat32Array()
 var _k: float
 var _corner: float
 var _depth: float
@@ -62,18 +60,6 @@ func _init(p_settings: TunnelSettings, p_edges: Array, p_openings: Array, centre
 	for i in edges.size():
 		var e: TunnelEdge = edges[i]
 		_guess[i] = e.nearest_segment(centre)
-		for j in e.shafts.size():
-			var sh := e.shafts[j]
-			if bounds.size != Vector3.ZERO:
-				var reach := sh.z + settings.junction_blend + 40.0
-				if sh.x < bounds.position.x - reach or sh.x > bounds.end.x + reach:
-					continue
-				if sh.y < bounds.position.z - reach or sh.y > bounds.end.z + reach:
-					continue
-				if e.shaft_tops[j] + 60.0 < bounds.position.y:
-					continue
-			_shafts.append(sh)
-			_shaft_tops.append(e.shaft_tops[j])
 	_k = settings.junction_blend
 	_corner = settings.floor_corner
 	_depth = settings.channel_depth
@@ -184,14 +170,6 @@ func _edge_distance(i: int, p: Vector3, disp: float) -> float:
 	return smax(circle, fl, r * _corner)
 
 
-func _shaft_distance(j: int, p: Vector3) -> float:
-	var sh := _shafts[j]
-	var dx := p.x - sh.x
-	var dz := p.z - sh.y
-	var side := sqrt(dx * dx + dz * dz) - sh.z
-	return maxf(maxf(side, sh.w - p.y), p.y - (_shaft_tops[j] + 40.0))
-
-
 ## The signed distance at p (negative = air).
 func distance(p: Vector3) -> float:
 	var disp := _wall_displacement(p)
@@ -217,9 +195,6 @@ func distance(p: Vector3) -> float:
 			if d < acc:
 				acc_hf = _hf
 			acc = smin(acc, d, k)
-	for j in _shafts.size():
-		var d := _shaft_distance(j, p)
-		acc = smin(acc, d, _shafts[j].z * 0.9)
 	for o in openings:
 		var op: TunnelOpening = o
 		acc = smin(acc, op.air_distance(p), op.mouth_radius * 0.35)
@@ -261,25 +236,85 @@ func probe(p: Vector3) -> float:
 		acc = d if acc == INF else smin(acc, d, _k)
 	if info_edge2 >= 0:
 		info_mix = clampf(0.5 - 0.5 * (second - best) / maxf(_k, 0.001), 0.0, 0.5)
-	for j in _shafts.size():
-		acc = smin(acc, _shaft_distance(j, p), _shafts[j].z * 0.9)
 	for o in openings:
 		var op: TunnelOpening = o
 		acc = smin(acc, op.air_distance(p), op.mouth_radius * 0.35)
 	return acc if acc != INF else 100000.0
 
 
-## True where the surface at p is not drawn: above the open top of a skylight shaft, or
-## outside an entrance collar.
+## True if any tunnel here has terraced sections (see sweep_margin).
+func has_sweeps() -> bool:
+	for e in edges:
+		if not (e as TunnelEdge).sweeps.is_empty():
+			return true
+	return false
+
+
+## How far p lies inside the space a terraced section draws (positive, metres), or outside
+## it (negative). The cave field only draws outside: the junction caverns, forks, entrance
+## mouths and dead ends. Sections own everything within a band round their tunnel's
+## centreline between the stretch's ends (plus a metre of overlap).
+func sweep_margin(p: Vector3) -> float:
+	var best := -INF
+	var disp := settings.max_displacement()
+	for e in edges:
+		var te: TunnelEdge = e
+		if te.sweeps.is_empty():
+			continue
+		var reach := te.max_radius * 1.2 + disp + 10.0
+		var box := te.aabb
+		if p.x < box.position.x - reach or p.x > box.end.x + reach or p.z < box.position.z - reach or p.z > box.end.z + reach:
+			continue
+		var pr := te.project(p)
+		var band := te.value_at(te.radius, pr.x) * 1.2 + disp + 10.0 - pr.y
+		if band < best:
+			continue
+		for iv in te.sweeps:
+			var m := minf(minf(pr.x - (iv.x + 1.0), iv.y - 1.0 - pr.x), band)
+			best = maxf(best, m)
+	return best
+
+
+## True when terraced sections draw all the cave surface within `half` metres of p (so a
+## chunk there has nothing left to draw): p sits well inside one tunnel's terraced stretch
+## and no other tunnel, cavern or entrance comes near enough to have surface there.
+func chunk_covered(p: Vector3, half: float) -> bool:
+	var disp := settings.max_displacement()
+	var owner_found := false
+	var near: Array[TunnelEdge] = []
+	for e in edges:
+		var te: TunnelEdge = e
+		var reach := te.max_radius * 1.2 + disp + 10.0 + half
+		var box := te.aabb
+		if p.x < box.position.x - reach or p.x > box.end.x + reach or p.z < box.position.z - reach or p.z > box.end.z + reach or p.y < box.position.y - reach or p.y > box.end.y + reach:
+			continue
+		near.append(te)
+	for te in near:
+		if te.sweeps.is_empty() or owner_found:
+			continue
+		var pr := te.project(p)
+		for iv in te.sweeps:
+			if pr.x - (iv.x + 1.0) > half and iv.y - 1.0 - pr.x > half:
+				owner_found = true
+				break
+		if owner_found:
+			# Every other tunnel's surface must be out of reach.
+			for o in near:
+				if o == te:
+					continue
+				var po := o.project(p)
+				if po.y - o.value_at(o.radius, po.x) * 1.2 - disp - 10.0 < half:
+					return false
+	if not owner_found:
+		return false
+	for op in openings:
+		if (op as TunnelOpening).world_centre().distance_to(p) < (op as TunnelOpening).collar_radius * 2.0 + half:
+			return false
+	return true
+
+
+## True where the surface at p is not drawn: outside an entrance collar.
 func clipped(p: Vector3, margin: float) -> bool:
-	for j in _shafts.size():
-		if p.y > _shaft_tops[j]:
-			var sh := _shafts[j]
-			var dx := p.x - sh.x
-			var dz := p.z - sh.y
-			var reach := sh.z * 1.9 + margin
-			if dx * dx + dz * dz < reach * reach:
-				return true
 	for o in openings:
 		if (o as TunnelOpening).clips(p, margin):
 			return true

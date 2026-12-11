@@ -8,7 +8,9 @@ render_mode cull_back, diffuse_burley, specular_schlick_ggx;
 //
 // Vertex data (see TunnelMesher): COLOR = residential, industrial, park, farmland weights;
 // UV = metres along the tunnel, metres across from the middle; UV2 = pools weight, metres
-// above the floor.
+// above the floor. Terraced sections (TunnelSectionMesher) also set CUSTOM0 = metres from
+// the terrace's front edge, road on this terrace, ramp share, 1; roads run along the front
+// of terraces and up the ramps between them.
 
 #include "res://addons/mega_tunnel/shaders/tunnel_fields.gdshaderinc"
 
@@ -40,6 +42,9 @@ uniform vec3 mud : source_color = vec3(0.42, 0.36, 0.28);
 uniform vec3 river_bed : source_color = vec3(0.52, 0.48, 0.40);
 uniform float channel_half_width = 20.0;
 uniform float pool_widening = 2.5;
+uniform float road_width = 9.0;
+uniform vec3 road_line : source_color = vec3(0.78, 0.74, 0.62);
+uniform vec3 terrace_kerb : source_color = vec3(0.62, 0.58, 0.52);
 group_uniforms;
 
 // Set per chunk by TunnelWorld when debug_lods is on: tints each detail level.
@@ -47,10 +52,12 @@ instance uniform float debug_lod = -1.0;
 
 varying vec3 world_pos;
 varying vec3 world_normal;
+varying vec4 terrace;
 
 void vertex() {
 	world_pos = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz;
 	world_normal = normalize(MODEL_NORMAL_MATRIX * NORMAL);
+	terrace = CUSTOM0;
 }
 
 vec3 strata_colour(float i) {
@@ -114,9 +121,10 @@ void fragment() {
 		vec3 ground = bare_ground * (0.75 + 0.5 * n_mid) * (0.85 + 0.3 * grain);
 		float bare = clamp(1.0 - res - ind - park - farm - pools, 0.0, 1.0);
 		vec3 g = ground * bare;
-		// Residential: paving, a street along each bank and cross streets.
+		// Residential: paving, a street along each bank (cave-field floors) and cross streets.
+		bool section = terrace.w > 0.5;
 		float bank = abs(across) - ch;
-		float lane = 1.0 - smoothstep(4.0, 6.0, abs(bank - 9.0));
+		float lane = section ? 0.0 : 1.0 - smoothstep(4.0, 6.0, abs(bank - 9.0));
 		float cross_st = 1.0 - smoothstep(3.0, 4.5, abs(mod(along, 120.0) - 60.0));
 		vec3 town = paving * (0.85 + 0.3 * n_fine);
 		town = mix(town, street * (0.9 + 0.2 * n_fine), max(lane, cross_st * step(0.0, bank)));
@@ -132,6 +140,18 @@ void fragment() {
 		g += farm_ground(vec2(across, along), n_fine, n_mid, grass_a) * farm;
 		// Pools: wet mud and stone.
 		g += mud * (0.8 + 0.4 * n_fine) * pools;
+		// Terraces: a pale kerb along each front edge, a road behind it, roads up the ramps.
+		if (section) {
+			float kerb = (1.0 - smoothstep(0.6, 1.2, terrace.x)) * (1.0 - step(0.01, terrace.z));
+			float road_mid = 1.5 + road_width * 0.5;
+			float on_road = (1.0 - smoothstep(road_width * 0.5 - 0.4, road_width * 0.5 + 0.4, abs(terrace.x - road_mid))) * terrace.y;
+			on_road = max(on_road, smoothstep(0.82, 0.95, terrace.z) * terrace.y * step(n.y, 0.995));
+			vec3 asphalt = street * (0.9 + 0.2 * n_fine);
+			float dash = step(abs(terrace.x - road_mid), 0.15) * step(0.5, fract(along / 7.0)) * terrace.y;
+			asphalt = mix(asphalt, road_line, dash);
+			g = mix(g, asphalt, on_road);
+			g = mix(g, terrace_kerb * (0.85 + 0.3 * n_fine), kerb * (1.0 - on_road));
+		}
 		// The river bed and banks.
 		float bed = 1.0 - smoothstep(ch * 0.85, ch * 1.15, abs(across));
 		g = mix(g, river_bed * (0.75 + 0.5 * n_fine), bed);

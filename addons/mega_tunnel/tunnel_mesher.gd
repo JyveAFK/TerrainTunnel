@@ -51,6 +51,13 @@ static func build(field: TunnelField, origin: Vector3, size: float, n: int) -> D
 	var nb := stops.size() - 1
 	var far_block := PackedByteArray()
 	far_block.resize(nb * nb * nb)
+	# Space drawn by terraced sections (see TunnelField.sweep_margin): blocks wholly inside
+	# it are skipped, quads are only tested in blocks it cuts through.
+	var sweeps := field.has_sweeps()
+	var block_margin := PackedFloat32Array()
+	block_margin.resize(nb * nb * nb)
+	block_margin.fill(-INF)
+	var block_half := float(BLOCK) * vs * 0.866 + 1.0
 	for zi in stops.size() - 1:
 		for yi in stops.size() - 1:
 			for xi in stops.size() - 1:
@@ -72,6 +79,14 @@ static func build(field: TunnelField, origin: Vector3, size: float, n: int) -> D
 						pos = true
 				var far := lo > margin and not (neg and pos)
 				var fill := -1.0 if neg else 1.0
+				if sweeps and not far:
+					var bc := origin0 + Vector3(float(x0 + x1), float(y0 + y1), float(z0 + z1)) * 0.5 * vs
+					var sm := field.sweep_margin(bc)
+					block_margin[xi + yi * nb + zi * nb * nb] = sm
+					evals += 1
+					if sm > block_half:
+						far = true
+						fill = 1.0
 				for z in range(z0, z1 + 1):
 					for y in range(y0, y1 + 1):
 						var row := y * m + z * mm
@@ -180,18 +195,27 @@ static func build(field: TunnelField, origin: Vector3, size: float, n: int) -> D
 	if tris.is_empty():
 		return {"evals": evals}
 
-	# Drop quads that are clipped (above an open shaft, outside an entrance collar).
+	# Drop quads that are clipped (outside an entrance collar).
 	var keep := PackedInt32Array()
 	var world := PackedVector3Array()
 	world.resize(positions.size())
 	for i in positions.size():
 		world[i] = origin0 + positions[i] * vs
-	var has_clip := not field._shafts.is_empty() or not field.openings.is_empty()
+	var has_clip := not field.openings.is_empty()
 	for t in range(0, tris.size(), 6):
-		if has_clip:
+		if has_clip or sweeps:
 			var cen := (world[tris[t]] + world[tris[t + 1]] + world[tris[t + 2]] + world[tris[t + 5]]) * 0.25
-			if field.clipped(cen, vs):
+			if has_clip and field.clipped(cen, vs):
 				continue
+			if sweeps:
+				var gc := (cen - origin0) / vs
+				var bi := mini(maxi(floori(gc.x / float(BLOCK)), 0), nb - 1) + mini(maxi(floori(gc.y / float(BLOCK)), 0), nb - 1) * nb + mini(maxi(floori(gc.z / float(BLOCK)), 0), nb - 1) * nb * nb
+				var bm := block_margin[bi]
+				if bm > block_half:
+					continue
+				if (bm > -block_half or bm == -INF) and field.sweep_margin(cen) > 0.0:
+					evals += 1
+					continue
 		for k in 6:
 			keep.append(tris[t + k])
 			used[tris[t + k]] = 1

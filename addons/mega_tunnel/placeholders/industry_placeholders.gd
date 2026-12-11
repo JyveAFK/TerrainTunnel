@@ -137,3 +137,20 @@ static func park_lamp() -> ArrayMesh:
 	TunnelTownPlaceholders.box(st, Transform3D(Basis(), Vector3(0, 4.4, 0)), Vector3(0.5, 0.6, 0.5), Color(1.0, 0.85, 0.55, 0.5))
 	TunnelTownPlaceholders.bench(st, Transform3D(Basis(), Vector3(1.4, 0, 0)))
 	return _finish(st)
+
+
+## A road bridge: deck and parapets, road level at the origin, 12 m wide (x), 1 unit long
+## along +Z centred on the origin (stretched to the span when placed), with a pier block
+## under the middle.
+static func bridge(p_seed: int) -> ArrayMesh:
+	var rng := RandomNumberGenerator.new()
+	rng.seed = p_seed
+	var st := _begin()
+	var stone: Color = [Color(0.62, 0.58, 0.52), Color(0.55, 0.56, 0.57)][p_seed % 2]
+	var deck := Color(0.26, 0.26, 0.27)
+	TunnelTownPlaceholders.box(st, Transform3D(Basis(), Vector3(0, -0.8, 0)), Vector3(12.0, 1.6, 1.0), stone)
+	TunnelTownPlaceholders.box(st, Transform3D(Basis(), Vector3(0, 0.02, 0)), Vector3(10.4, 0.06, 1.0), deck)
+	for side in [-1.0, 1.0]:
+		TunnelTownPlaceholders.box(st, Transform3D(Basis(), Vector3(side * 5.6, 0.55, 0)), Vector3(0.8, 1.1, 1.0), stone)
+	TunnelTownPlaceholders.box(st, Transform3D(Basis(), Vector3(0, -6.0, 0)), Vector3(7.0, 9.0, 0.08), stone)
+	return _finish(st)
