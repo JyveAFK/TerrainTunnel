@@ -46,7 +46,9 @@ round an entrance mouth), `TunnelWater`, `TunnelProps`.
   75 degrees, so it can never curl back across itself, and never tighter than about twice its
   half-width. It never climbs or dips: the river banks stay at `base_height` (or the mouth's
   floor) all the way.
-- Both ends are closed with a flat end wall, unless an entrance opens the start.
+- Both ends are closed with a flat end wall (`end_wall_material`), unless an entrance opens
+  the start. `TunnelWorld.end_wall_scene` replaces the end walls with your own scene (see
+  "Scenes at the ends" below).
 - `TunnelEdge.curve` is the tunnel's `Curve3D` (level), handy for paths, rails or AI.
   `TunnelWorld.network.get_tunnel()` returns the tunnel.
 
@@ -64,7 +66,7 @@ truly level.
   every so often (`ramp_share`) a riser becomes a ramp (`ramp_width`) so the roads link up.
 - The roof is an oval arch from the top shelf's foot over the top, with the wall lumps
   (`wall_noise_amount`) tapered to nothing at the feet so it always meets the terraces.
-- The ends of the tunnel are flat end walls (in the roof material).
+- The ends of the tunnel are flat end walls (`end_wall_material`, else the roof material).
 - With an entrance, the tunnel's first stretch, round the mouth, is drawn from a **signed
   distance field** instead (a round tube with a flat floor, melted into the rock collar).
   The terraces ease flat and the oval eases round over `terrace_taper` metres to meet it, and
@@ -95,6 +97,29 @@ bank and the ceiling, hundreds of metres away, are coarse. Parts are built on wo
 threads, missing ones first, then by distance and by how near they are to the view
 direction; the order is sorted again when you move `reselect_distance` or turn more than 15
 degrees. Collision is added at the finest level when `collision` is on.
+
+Finished meshes are added at most `sections_per_frame` (8) a frame on `TunnelWorld`, so a
+burst of finished parts doesn't stall a frame while you move. Far away, where every part of
+a piece is at the coarsest level, `far_merge` (8) pieces are merged into one mesh per
+material (a block), so the far tunnel is a few dozen draw calls instead of hundreds (the
+stream test: 742 parts on screen drawn as 235 meshes). A block is replaced by its parts again
+as you come near. 1 = no merging.
+
+**Performance against looks** (all on `TunnelSettings`, group "Sections"; every one is safe
+to change and call `regenerate()`):
+
+| Setting | Default | What it trades |
+| --- | --- | --- |
+| `section_length` | 64 m | Length of a piece along the tunnel. Longer = fewer meshes and draw calls, but each takes longer to build and detail changes in bigger steps. |
+| `section_step` | 2 m | Spacing of the rings along the tunnel at full detail (doubles per level). |
+| `section_across_step` | 4 m | Spacing of the columns across the terraces at full detail (doubles per level). 6 or 8 = a coarser, much cheaper full detail. |
+| `roof_column_size` | 0 (auto) | Width of the ceiling's columns round the arch at full detail; 0 = radius / 60 (about 15 m extra large, 4 m small). Never finer than `section_across_step`. |
+| `section_lod_near` | 110 m | Full detail out to this distance, halving at each doubling. |
+| `section_lod_max` | 4 | Coarsest level. |
+| `far_merge` | 8 | Pieces merged per far block (1 = off). |
+
+Pieces now shade as one surface: each piece's normals are worked out with one more ring
+beyond each end, so neighbouring pieces agree at the join and there is no vertical seam.
 
 **SDF chunks** (only round an entrance mouth), modelled on NoiseTerrain's cell streaming,
 in 3D:
@@ -165,17 +190,40 @@ built-in ones:
 | `greenery_material` | trees, bushes, reeds | vertex-colour prop shader |
 | `structure_material` | buildings, rocks, lamps, bridges | vertex-colour prop shader |
 | `rib_material` | ribs at an entrance mouth, skylight collars | concrete grey |
+| `end_wall_material` | the flat walls closing the tunnel's ends (planar UVs, metres across and down) | the roof material |
 
 The farmland patchwork, grass, paving and roads are painted by the built-in floor shader, so
 a floor material of your own replaces those too.
 
 `shaders/tunnel_rock.gdshader`: horizontal strata in five colours (deep red, rust, grey, cream,
 dark), warped (`strata_warp`) and dipping (`strata_tilt`), with thin sub-layers, a dark seam at
-the base of each layer, soot on the ceiling, triplanar grain and bumps (no UV seams). The floor
-takes the biome's ground. All colours are uniforms. Your own roof or floor shader gets this
-vertex data: COLOR = residential, industrial, park, farmland weights; UV = metres along
-the tunnel, metres across; UV2 = pools weight, metres above the floor; on terraced sections
-CUSTOM0 = metres from the shelf front, road, ramp, 1.
+the base of each layer, soot on the ceiling, grain and bumps. The floor takes the biome's
+ground. All colours are uniforms. Group "unwrap": `use_unwrap` samples the grain and bumps
+with the walls' UVs instead of triplanar (one texture read instead of three);
+`strata_follow_unwrap` runs the layers round the section instead of by world height;
+`rock_texture` (+ `rock_texture_strength`, `rock_texture_tiling` in metres, `rock_normal`,
+`rock_normal_strength`) lays your own tiling rock texture over the walls. To change these on
+the built-in material, use `TunnelWorld.get_roof_material()` (or assign your own
+ShaderMaterial with this shader to the slots).
+
+**UV unwrap.** The terraced sections are fully unwrapped, so you don't need a triplanar
+shader:
+
+- `UV.x` = metres along the tunnel (continuous from piece to piece).
+- `UV.y` = metres round the cross-section, measured along the surface: 0 in the middle of the
+  river bed, negative to the left, positive to the right, running out over the banks, along
+  every shelf and up every riser, then up the right wall, over the ceiling and down to the
+  left wall's foot. It comes from the profile, not the mesh, so it is the same at every level
+  of detail and on both sides of every join.
+- `CUSTOM1.x` = metres across from the middle (straight, not along the surface).
+- The end walls have their own planar UVs (`UV` = metres across, metres down, seen from
+  inside), which is why they have their own material slot.
+- The SDF chunks round an entrance mouth keep the old layout (UV = along, across) and have no
+  CUSTOM0, so the built-in shader keeps them triplanar.
+
+Your own roof or floor shader gets this vertex data: COLOR = residential, industrial, park,
+farmland weights; UV as above; UV2 = pools weight, metres above the floor; on terraced
+sections CUSTOM0 = metres from the shelf front, road, ramp, 1 and CUSTOM1 = metres across, 0.
 
 ## Entrances (`TunnelEntrance`)
 
@@ -194,6 +242,36 @@ mouth: include `shaders/tunnel_cutout.gdshaderinc` in its shader, call `tunnel_c
 
 The tunnel must not poke out of the host: pick a size and length that fit (the entrance demo
 uses a small tunnel, 8 km long, under a 500 m plateau).
+
+### Scenes at the mouth and the ends
+
+**Entrance gate** (`TunnelEntrance.gate_scene`): your gate, iris or airlock. The mouth is
+always open; this scene is put in it as a child of the entrance. Make it with:
+
+- origin in the middle of the mouth (the entrance node's origin),
+- -Z pointing into the tunnel, +Z out, +Y up,
+- the mouth round, radius `mouth_radius`, its floor (the river and bank level) at
+  y = -`mouth_radius` x `floor_level` (0.5 by default, so 30 m below the origin for a 60 m
+  mouth).
+
+`gate_offset` moves it that many metres into the tunnel. `gate_scale_to_mouth` scales it by
+`mouth_radius`, for a scene made for a mouth of radius 1. If the scene's root has a method
+`fit_tunnel(half_width: float, half_height: float, floor_y: float)` it is called after
+placing, with the mouth radius twice and that floor height (in the scene's own units).
+
+**End wall** (`TunnelWorld.end_wall_scene`): replaces the generated end walls (the far end,
+and the start when there is no entrance) with your scene: a structure, or an opening to the
+other side of the island. Same convention, at the very end of the tunnel:
+
+- origin on the centreline at the end (half the height above the bank level, give or take),
+- +Z pointing out of the tunnel (away from the inside), +Y up, 1 unit = 1 metre,
+- `fit_tunnel(half_width, half_height, floor_y)` is called if present, with the tunnel's
+  half-width there, its radius (half the height) and the bank level below the origin
+  (negative), so the scene can size itself to the oval.
+
+The terraces and ceiling stop flat at the end, so the scene should cover the cross-section
+(an oval `2 x half_width` wide, `2 x half_height` tall, its middle at the origin; the floor is
+cut off at `floor_y`).
 
 ### Entrances in floating islands
 

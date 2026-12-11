@@ -83,15 +83,26 @@ enum Size { SMALL, MEDIUM, LARGE, EXTRA_LARGE }
 @export var bridge_spacing: float = 420.0
 
 @export_group("Sections")
-## Tunnels are drawn in sections this long (metres), each at its own level of detail.
+## Detail against speed. The tunnel is drawn in pieces this long (metres). Longer pieces
+## mean fewer meshes and fewer joins, but each takes longer to rebuild when its detail
+## changes (about in proportion).
 @export var section_length: float = 64.0
-## Finest step along a tunnel (metres) and round the ceiling; doubles each level.
+## Metres between rings along the tunnel at full detail (doubles at each coarser level).
+## Bigger = fewer faces, coarser close up.
 @export var section_step: float = 2.0
-## Distance (metres) out to which sections are drawn at the finest step; each level out
-## doubles it.
+## Metres between columns across the terraces at full detail (doubles at each level).
+@export var section_across_step: float = 4.0
+## Width of a column round the ceiling at full detail (metres, doubles at each level).
+## 0 = automatic: the radius / 60 (about 15 m in an extra large tunnel), never finer than
+## section_across_step.
+@export var roof_column_size: float = 0.0
+## Distance (metres) out to which pieces are drawn at full detail; each level out doubles it.
 @export var section_lod_near: float = 110.0
 ## Coarsest level.
 @export_range(1, 6) var section_lod_max: int = 4
+## Pieces at the coarsest level are merged this many at a time into one mesh (fewer draw
+## calls far away). 1 = no merging.
+@export_range(1, 32) var far_merge: int = 8
 ## How far from an entrance mouth's collar the terraced mesh starts (metres).
 @export var cut_margin: float = 25.0
 

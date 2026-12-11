@@ -11,6 +11,13 @@ render_mode cull_back, diffuse_burley, specular_schlick_ggx;
 // above the floor. Terraced sections (TunnelSectionMesher) also set CUSTOM0 = metres from
 // the terrace's front edge, road on this terrace, ramp share, 1; roads run along the front
 // of terraces and up the ramps between them.
+//
+// Terraced sections are UV unwrapped: UV = metres along the tunnel, metres round the
+// cross-section (arc length, 0 in the river's middle, negative on the left, running up the
+// wall and over the ceiling), and CUSTOM1.x = metres across from the middle. The end walls
+// have planar UVs (metres across, metres down). With use_unwrap on, the grain, bumps and
+// rock_texture use those UVs instead of triplanar mapping (the cave-field chunks round an
+// entrance mouth stay triplanar).
 
 #include "res://addons/mega_tunnel/shaders/tunnel_fields.gdshaderinc"
 
@@ -29,6 +36,23 @@ uniform float strata_tilt = 0.015;    // Dip of the layers.
 uniform float grain_strength : hint_range(0.0, 1.0) = 0.35;
 uniform float bump_strength : hint_range(0.0, 2.0) = 0.8;
 uniform float ceiling_soot : hint_range(0.0, 1.0) = 0.35;
+group_uniforms;
+
+group_uniforms unwrap;
+// Sample grain and bumps with the sections' UVs instead of triplanar (cheaper: one
+// texture read each instead of three).
+uniform bool use_unwrap = false;
+// Strata run along the unwrap's v (round the section) instead of world height.
+uniform bool strata_follow_unwrap = false;
+// Your own tiling rock texture over the walls and ceiling (multiplied in). Sampled with the
+// unwrap when use_unwrap is on, else triplanar.
+uniform sampler2D rock_texture : source_color, repeat_enable, filter_linear_mipmap_anisotropic, hint_default_white;
+uniform float rock_texture_strength : hint_range(0.0, 1.0) = 0.0;
+// Metres per repeat of rock_texture (along, round).
+uniform vec2 rock_texture_tiling = vec2(24.0, 24.0);
+// Its normal map (optional; strength 0 = off).
+uniform sampler2D rock_normal : hint_normal, repeat_enable, filter_linear_mipmap_anisotropic;
+uniform float rock_normal_strength : hint_range(0.0, 2.0) = 0.0;
 group_uniforms;
 
 group_uniforms ground;
@@ -53,11 +77,28 @@ instance uniform float debug_lod = -1.0;
 varying vec3 world_pos;
 varying vec3 world_normal;
 varying vec4 terrace;
+varying float across_m;
 
 void vertex() {
 	world_pos = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz;
 	world_normal = normalize(MODEL_NORMAL_MATRIX * NORMAL);
 	terrace = CUSTOM0;
+	across_m = CUSTOM1.x;
+}
+
+// Tangent frame from screen-space derivatives (no tangents in the mesh): maps a tangent-space
+// normal-map offset (x along u, y along v) to world space.
+vec3 uv_bump(vec3 n, vec3 p, vec2 uv, vec3 tn) {
+	vec3 dp1 = dFdx(p);
+	vec3 dp2 = dFdy(p);
+	vec2 duv1 = dFdx(uv);
+	vec2 duv2 = dFdy(uv);
+	vec3 dp2perp = cross(dp2, n);
+	vec3 dp1perp = cross(n, dp1);
+	vec3 t = dp2perp * duv1.x + dp1perp * duv2.x;
+	vec3 b = dp2perp * duv1.y + dp1perp * duv2.y;
+	float k = inversesqrt(max(max(dot(t, t), dot(b, b)), 1e-12));
+	return (t * tn.x + b * tn.y) * k;
 }
 
 vec3 strata_colour(float i) {
@@ -82,11 +123,14 @@ void fragment() {
 	w /= (w.x + w.y + w.z);
 	vec3 p = world_pos;
 	float dist = length(VERTEX);
+	bool section = terrace.w > 0.5;
+	bool unwrap = use_unwrap && section;
+	vec2 uv = UV;
 
 	// Layers: height, warped by big slow noise and dipping gently.
 	float big = texture(detail_noise, p.xz / 1400.0).r - 0.5;
-	float mid = tri_grey(p, w, 90.0) - 0.5;
-	float h = p.y + big * strata_warp * 2.0 + mid * 3.0 + p.x * strata_tilt;
+	float mid = (unwrap ? texture(detail_noise, uv / 90.0).r : tri_grey(p, w, 90.0)) - 0.5;
+	float h = (strata_follow_unwrap && section ? uv.y : p.y) + big * strata_warp * 2.0 + mid * 3.0 + p.x * strata_tilt;
 	float band = h / strata_spacing;
 	float bi = floor(band);
 	float bf = fract(band);
@@ -95,8 +139,18 @@ void fragment() {
 	float sub = sin(h * 2.1 + mid * 4.0) * 0.5 + 0.5;
 	rock *= 0.88 + 0.16 * sub;
 	rock *= mix(0.6, 1.0, smoothstep(0.0, 0.06, bf));
-	float grain = tri_grey(p, w, 7.0);
-	float grain2 = tri_grey(p, w, 31.0);
+	float grain = unwrap ? texture(detail_noise, uv / 7.0).r : tri_grey(p, w, 7.0);
+	float grain2 = unwrap ? texture(detail_noise, uv / 31.0).r : tri_grey(p, w, 31.0);
+	if (rock_texture_strength > 0.0) {
+		vec3 tex;
+		if (unwrap) {
+			tex = texture(rock_texture, uv / rock_texture_tiling).rgb;
+		} else {
+			float ts = rock_texture_tiling.x;
+			tex = texture(rock_texture, p.zy / ts).rgb * w.x + texture(rock_texture, p.xz / ts).rgb * w.y + texture(rock_texture, p.xy / ts).rgb * w.z;
+		}
+		rock = mix(rock, rock * tex * 2.0, rock_texture_strength);
+	}
 	rock *= 1.0 - grain_strength * 0.5 + grain_strength * (grain * 0.6 + grain2 * 0.4);
 	// Soot and damp on the ceiling, dust on ledges.
 	rock *= 1.0 - ceiling_soot * smoothstep(0.2, -0.7, n.y);
@@ -114,7 +168,7 @@ void fragment() {
 		float farm = COLOR.a;
 		float pools = UV2.x;
 		float along = UV.x;
-		float across = UV.y;
+		float across = section ? across_m : UV.y;
 		float ch = channel_half_width * mix(1.0, pool_widening, pools);
 		float n_fine = texture(detail_noise, p.xz / 9.0).r;
 		float n_mid = texture(detail_noise, p.xz / 70.0).r;
@@ -122,7 +176,6 @@ void fragment() {
 		float bare = clamp(1.0 - res - ind - park - farm - pools, 0.0, 1.0);
 		vec3 g = ground * bare;
 		// Residential: paving, a street along each bank (cave-field floors) and cross streets.
-		bool section = terrace.w > 0.5;
 		float bank = abs(across) - ch;
 		float lane = section ? 0.0 : 1.0 - smoothstep(4.0, 6.0, abs(bank - 9.0));
 		float cross_st = 1.0 - smoothstep(3.0, 4.5, abs(mod(along, 120.0) - 60.0));
@@ -160,12 +213,22 @@ void fragment() {
 	}
 
 	// Bumps: triplanar normal map, faded out with distance.
-	vec3 bx = texture(detail_normal, p.zy / 19.0).rgb * 2.0 - 1.0;
-	vec3 by = texture(detail_normal, p.xz / 19.0).rgb * 2.0 - 1.0;
-	vec3 bz = texture(detail_normal, p.xy / 19.0).rgb * 2.0 - 1.0;
-	vec3 bump = vec3(0.0, bx.y, bx.x) * w.x + vec3(by.x, 0.0, by.y) * w.y + vec3(bz.x, bz.y, 0.0) * w.z;
+	vec3 bump;
+	if (unwrap) {
+		bump = uv_bump(n, p, uv, texture(detail_normal, uv / 19.0).rgb * 2.0 - 1.0);
+	} else {
+		vec3 bx = texture(detail_normal, p.zy / 19.0).rgb * 2.0 - 1.0;
+		vec3 by = texture(detail_normal, p.xz / 19.0).rgb * 2.0 - 1.0;
+		vec3 bz = texture(detail_normal, p.xy / 19.0).rgb * 2.0 - 1.0;
+		bump = vec3(0.0, bx.y, bx.x) * w.x + vec3(by.x, 0.0, by.y) * w.y + vec3(bz.x, bz.y, 0.0) * w.z;
+	}
 	float fade = bump_strength * (1.0 - floorness * 0.6) * smoothstep(900.0, 20.0, dist);
-	vec3 nn = normalize(n + bump * fade);
+	vec3 nn = n + bump * fade;
+	if (rock_normal_strength > 0.0 && unwrap) {
+		vec3 rn = texture(rock_normal, uv / rock_texture_tiling).rgb * 2.0 - 1.0;
+		nn += uv_bump(n, p, uv / rock_texture_tiling, rn) * rock_normal_strength * (1.0 - floorness);
+	}
+	nn = normalize(nn);
 
 	if (debug_lod >= 0.0) {
 		vec3 tints[6] = vec3[](vec3(1.0, 0.2, 0.2), vec3(1.0, 0.7, 0.1), vec3(0.3, 1.0, 0.3), vec3(0.2, 0.8, 1.0), vec3(0.4, 0.3, 1.0), vec3(1.0, 0.3, 1.0));

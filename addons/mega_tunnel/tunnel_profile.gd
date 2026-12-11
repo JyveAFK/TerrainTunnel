@@ -44,6 +44,13 @@ var foot: Array[Vector2] = [Vector2.ZERO, Vector2.ZERO]
 var roof_from: float = 0.0
 var roof_to: float = PI
 
+## Arc-length tables for the wall's UV unwrap (made on first use): per side, the floor's
+## break points out from the middle as (x, y, metres along the floor from the middle); and
+## the ceiling's length from the right foot at ROOF_SAMPLES + 1 even steps of angle.
+var _knots: Array[PackedVector3Array] = []
+var _roof_len := PackedFloat32Array()
+const ROOF_SAMPLES := 96
+
 
 static func make(p_edge: TunnelEdge, p_settings: TunnelSettings, p_at: float) -> TunnelProfile:
 	var pr := TunnelProfile.new()
@@ -249,3 +256,91 @@ func distance(p: Vector2) -> float:
 	if is_nan(fy):
 		return maxf(to_roof, 0.0) if to_roof != -INF else absf(p.x) - maxf(foot[0].x, foot[1].x)
 	return maxf(fy - p.y, to_roof)
+
+
+# ------------------------------------------------------------------ UV unwrap
+
+## The unwrapped "v" of a floor point at x (across): metres measured along the floor's
+## surface from the middle of the river bed, negative to the left. Consistent at every level
+## of detail (it comes from the profile, not the mesh).
+func floor_arc(x: float) -> float:
+	_make_arc_tables()
+	var side := 1 if x >= 0.0 else 0
+	var ax := absf(x)
+	var kn := _knots[side]
+	var n := kn.size()
+	var v := kn[n - 1].z
+	if ax < kn[n - 1].x:
+		# Binary search for the first knot at or past ax.
+		var lo := 1
+		var hi := n - 1
+		while lo < hi:
+			var mid := (lo + hi) >> 1
+			if kn[mid].x >= ax:
+				hi = mid
+			else:
+				lo = mid + 1
+		var a := kn[lo - 1]
+		var b := kn[lo]
+		var t := clampf((ax - a.x) / maxf(b.x - a.x, 0.0001), 0.0, 1.0)
+		v = lerpf(a.z, b.z, t)
+	return v if side == 1 else -v
+
+
+## The unwrapped "v" of a ceiling point at angle phi: carries on from the right foot's floor
+## value, up and over to the left foot.
+func roof_arc(phi: float) -> float:
+	_make_arc_tables()
+	var f := clampf((phi - roof_from) / maxf(roof_to - roof_from, 0.0001), 0.0, 1.0) * float(ROOF_SAMPLES)
+	var i := mini(floori(f), ROOF_SAMPLES - 1)
+	var base := _knots[1][_knots[1].size() - 1].z
+	return base + lerpf(_roof_len[i], _roof_len[i + 1], f - float(i))
+
+
+## The floor's break points on one side as (x, y, arc) (see floor_arc): 9 channel samples,
+## the bank edge, then each shelf's start and (but the last) its riser's foot, then the foot
+## of the wall. So shelf k starts at knot 10 + 2k and its riser at 11 + 2k.
+func arc_knots(side: int) -> PackedVector3Array:
+	_make_arc_tables()
+	return _knots[side]
+
+
+## The ceiling's length from the right foot at ROOF_SAMPLES + 1 even steps of angle.
+func roof_lengths() -> PackedFloat32Array:
+	_make_arc_tables()
+	return _roof_len
+
+
+func _make_arc_tables() -> void:
+	if not _knots.is_empty():
+		return
+	for side in 2:
+		var pts := PackedVector2Array()
+		for i in 9:
+			var x := ch * float(i) / 8.0
+			pts.append(Vector2(x, floor_y(x * (1.0 if side == 1 else -1.0))))
+		pts.append(Vector2(ch + 2.0, -fd))
+		var x0 := shelf_x0[side]
+		var rx := riser_x0[side]
+		var ys := shelf_y[side]
+		for k in x0.size():
+			pts.append(Vector2(x0[k], ys[k]))
+			if k < x0.size() - 1:
+				pts.append(Vector2(rx[k], ys[k]))
+		pts.append(Vector2(foot[side].x, ys[ys.size() - 1]))
+		var kn := PackedVector3Array()
+		var total := 0.0
+		for i in pts.size():
+			if i > 0:
+				total += pts[i].distance_to(pts[i - 1])
+			kn.append(Vector3(pts[i].x, pts[i].y, total))
+		_knots.append(kn)
+	_roof_len.resize(ROOF_SAMPLES + 1)
+	var prev := roof_point(roof_from)
+	var run := 0.0
+	_roof_len[0] = 0.0
+	for i in range(1, ROOF_SAMPLES + 1):
+		var q := roof_point(lerpf(roof_from, roof_to, float(i) / float(ROOF_SAMPLES)))
+		run += q.distance_to(prev)
+		_roof_len[i] = run
+		prev = q

@@ -3,7 +3,7 @@ extends SceneTree
 ## godot --path . -s tools/screenshot.gd -- [--only=start,up] [--size=1280x720]
 ## "--view=name:x:y:z:pitch:yaw" renders your own views (repeatable, degrees).
 ## "--scene=res://demo/entrance_demo.tscn" uses another scene (its camera's start is "start").
-## "--biomes" adds a shot in the middle of the nearest zone of each biome. "--shaft" puts a TunnelShaft in the ceiling 150 m ahead of
+## "--unwrap" turns on the rock shader's use_unwrap. "--biomes" adds a shot in the middle of the nearest zone of each biome. "--shaft" puts a TunnelShaft in the ceiling 150 m ahead of
 ## the start and adds a shot looking up at it.
 
 var shots := [
@@ -56,6 +56,11 @@ func _run() -> void:
 		if a.begins_with("--viewdist="):
 			world.view_distance = float(a.trim_prefix("--viewdist="))
 	root.add_child(scene)
+	# "--unwrap": the built-in rock shader samples with the walls' UV unwrap (use_unwrap).
+	if OS.get_cmdline_user_args().has("--unwrap"):
+		var rm := world.get_roof_material() as ShaderMaterial
+		if rm != null:
+			rm.set_shader_parameter("use_unwrap", true)
 	var cam: Camera3D = scene.get_node("FlyCamera")
 	cam.set_process(false)
 	var hud: CanvasLayer = scene.get_node("HUD")

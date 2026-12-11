@@ -17,14 +17,20 @@ extends RefCounted
 ##
 ## Vertex data for the rock shader (as TunnelMesher's, plus CUSTOM0):
 ## - COLOR: residential, industrial, park, farmland weights.
-## - UV: distance along the tunnel (plus a per-tunnel offset), metres across from the middle.
+## - UV: the unwrap, in metres: distance along the tunnel (plus a per-tunnel offset), and the
+##   distance measured round the section's surface (0 in the middle of the river bed, out
+##   along the floor and terraces to each wall's foot, negative to the left, then on from
+##   the right foot up over the ceiling). The same at every level of detail, so a texture
+##   can be tiled straight onto it (no triplanar needed). End walls get flat (x, y) metres.
 ## - UV2: pools weight, metres above the shelf below (0 on the floor).
 ## - CUSTOM0: metres from the shelf's front edge, road on this shelf (0..1), ramp (0..1),
 ##   1 (marks section geometry).
+## - CUSTOM1: metres across from the middle (straight across, for the built-in floor
+##   painting), 0.
 
 enum Strip { CHANNEL, SHELF, RISER, ROOF }
 
-const CUSTOM_FLAGS := Mesh.ARRAY_CUSTOM_RGBA_FLOAT << Mesh.ARRAY_FORMAT_CUSTOM0_SHIFT
+const CUSTOM_FLAGS := (Mesh.ARRAY_CUSTOM_RGBA_FLOAT << Mesh.ARRAY_FORMAT_CUSTOM0_SHIFT) | (Mesh.ARRAY_CUSTOM_RG_FLOAT << Mesh.ARRAY_FORMAT_CUSTOM1_SHIFT)
 
 ## A section is built in parts, each at its own level of detail, so the floor under the
 ## camera can be fine while the far bank and the ceiling are coarse: per side, the inner
@@ -90,7 +96,7 @@ static func part_boxes(edge: TunnelEdge, settings: TunnelSettings, s0: float, s1
 static func build(edge: TunnelEdge, settings: TunnelSettings, s0: float, s1: float, lod: int, shafts: PackedVector4Array, rib_start: bool, rib_end: bool, cap_start: bool = false, cap_end: bool = false, part: int = ALL_PARTS) -> Dictionary:
 	var scale := float(1 << lod)
 	var ds := settings.section_step * scale
-	var step_x := settings.section_step * 2.0 * scale
+	var step_x := settings.section_across_step * scale
 	var origin := edge.point_at(s0)
 	var mid := TunnelProfile.make(edge, settings, (s0 + s1) * 0.5)
 
@@ -115,7 +121,7 @@ static func build(edge: TunnelEdge, settings: TunnelSettings, s0: float, s1: flo
 	if with_roof:
 		# The ceiling is far from anyone on the floor: its columns can be wider in a big tunnel.
 		var arc := (mid.roof_to - mid.roof_from) * (mid.r + mid.hw) * 0.5
-		strips.append(Vector4i(Strip.ROOF, 0, 0, maxi(8, ceili(arc / maxf(step_x, mid.r / 60.0 * scale))) + 1))
+		strips.append(Vector4i(Strip.ROOF, 0, 0, maxi(8, ceili(arc / maxf(step_x, (settings.roof_column_size if settings.roof_column_size > 0.0 else mid.r / 60.0) * scale))) + 1))
 	else:
 		rib_start = false
 		rib_end = false
@@ -144,8 +150,14 @@ static func build(edge: TunnelEdge, settings: TunnelSettings, s0: float, s1: flo
 	var uvs := PackedVector2Array()
 	var uv2s := PackedVector2Array()
 	var custom := PackedFloat32Array()
+	var custom1 := PackedFloat32Array()
 	var centres := PackedVector3Array() # per ring, local
+	# Unskirted rings one step beyond each end, only for the normals: so the shading at a
+	# piece's end ring matches its neighbour's (no seam line at the joins).
+	var ghosts := PackedVector3Array()
+	ghosts.resize(ring_size * 2)
 	verts.resize(rings * ring_size)
+	custom1.resize(rings * ring_size * 2)
 	colours.resize(rings * ring_size)
 	uvs.resize(rings * ring_size)
 	uv2s.resize(rings * ring_size)
@@ -155,16 +167,25 @@ static func build(edge: TunnelEdge, settings: TunnelSettings, s0: float, s1: flo
 	var profiles: Array[TunnelProfile] = []
 	for i in stations.size():
 		profiles.append(TunnelProfile.make(edge, settings, stations[i]))
-	for ring in rings:
+	var ghost_profiles: Array[TunnelProfile] = [TunnelProfile.make(edge, settings, s0 - ds), TunnelProfile.make(edge, settings, s1 + ds)]
+	for ring in rings + 2:
+		var ghost := ring >= rings
 		var si := clampi(ring - 1, 0, stations.size() - 1)
-		var pr := profiles[si]
+		var pr := profiles[si] if not ghost else ghost_profiles[ring - rings]
 		var is_skirt := ring == 0 or ring == rings - 1
 		var w := pr.weights
 		var farm := w[TunnelSettings.FARMLAND]
 		var colour := Color(w[TunnelSettings.RESIDENTIAL], w[TunnelSettings.INDUSTRIAL], w[TunnelSettings.PARK], farm)
 		var pools := w[TunnelSettings.POOLS]
 		var u_along := pr.at + edge.uv_offset
-		centres.append(pr.centre - origin)
+		var knots: Array[PackedVector3Array] = []
+		var roof_len := PackedFloat32Array()
+		var roof_base := 0.0
+		if not ghost:
+			centres.append(pr.centre - origin)
+			knots = [pr.arc_knots(0), pr.arc_knots(1)]
+			roof_len = pr.roof_lengths()
+			roof_base = knots[1][knots[1].size() - 1].z
 		for t in strips.size():
 			var st := strips[t]
 			var base := ring * ring_size + strip_off[t]
@@ -174,6 +195,7 @@ static func build(edge: TunnelEdge, settings: TunnelSettings, s0: float, s1: flo
 			for c in st.w:
 				var f := float(c) / float(st.w - 1)
 				var p := Vector2.ZERO
+				var v := 0.0
 				var above := 0.0
 				var front := 0.0
 				var road := 0.0
@@ -204,12 +226,31 @@ static func build(edge: TunnelEdge, settings: TunnelSettings, s0: float, s1: flo
 					Strip.ROOF:
 						p = pr.roof_point(lerpf(pr.roof_from, pr.roof_to, f))
 						above = 100.0
+				if ghost:
+					ghosts[(ring - rings) * ring_size + strip_off[t] + c] = pr.to_world(p) - origin
+					continue
+				# The unwrap's v (TunnelProfile.floor_arc / roof_arc, from the tables directly).
+				match st.x:
+					Strip.ROOF:
+						var rf := f * float(TunnelProfile.ROOF_SAMPLES)
+						var ri := mini(floori(rf), TunnelProfile.ROOF_SAMPLES - 1)
+						v = roof_base + lerpf(roof_len[ri], roof_len[ri + 1], rf - float(ri))
+					Strip.SHELF:
+						v = sign * (knots[side][10 + 2 * k].z + front)
+					Strip.RISER:
+						var ka := knots[side][11 + 2 * k]
+						var kb := knots[side][12 + 2 * k]
+						v = sign * lerpf(ka.z, kb.z, f)
+					_:
+						v = pr.floor_arc(p.x)
+				var across := p.x
 				if is_skirt:
 					p += p.normalized() * skirt
 				var idx := base + c
 				verts[idx] = pr.to_world(p) - origin
 				colours[idx] = colour
-				uvs[idx] = Vector2(u_along, p.x)
+				uvs[idx] = Vector2(u_along, v)
+				custom1[idx * 2] = across
 				uv2s[idx] = Vector2(pools, above)
 				custom[idx * 4] = front
 				custom[idx * 4 + 1] = road
@@ -221,6 +262,13 @@ static func build(edge: TunnelEdge, settings: TunnelSettings, s0: float, s1: flo
 	var roof_indices := PackedInt32Array()
 	var normals := PackedVector3Array()
 	normals.resize(verts.size())
+	# Positions for shading: the skirt rings (first and last) stand in for the ghost rings, the
+	# surface carried on one step past the piece's ends, so both sides of a join agree.
+	var shade := verts.duplicate()
+	var last_ring := (rings - 1) * ring_size
+	for i in ring_size:
+		shade[i] = ghosts[i]
+		shade[last_ring + i] = ghosts[ring_size + i]
 	for t in strips.size():
 		var st := strips[t]
 		var flip := false
@@ -255,7 +303,8 @@ static func build(edge: TunnelEdge, settings: TunnelSettings, s0: float, s1: flo
 					var i0 := tri[q * 3]
 					var i1 := tri[q * 3 + 1]
 					var i2 := tri[q * 3 + 2]
-					var fn := -(verts[i1] - verts[i0]).cross(verts[i2] - verts[i0])
+					var v0 := shade[i0]
+					var fn := -(shade[i1] - v0).cross(shade[i2] - v0)
 					normals[i0] += fn
 					normals[i1] += fn
 					normals[i2] += fn
@@ -275,6 +324,7 @@ static func build(edge: TunnelEdge, settings: TunnelSettings, s0: float, s1: flo
 	arrays[Mesh.ARRAY_TEX_UV] = uvs
 	arrays[Mesh.ARRAY_TEX_UV2] = uv2s
 	arrays[Mesh.ARRAY_CUSTOM0] = custom
+	arrays[Mesh.ARRAY_CUSTOM1] = custom1
 	var floor_arrays := _subset(arrays, indices)
 	var roof_arrays := _subset(arrays, roof_indices)
 	var rib: Array = []
@@ -315,6 +365,8 @@ static func _subset(arrays: Array, indices: PackedInt32Array) -> Array:
 	var u1 := PackedVector2Array()
 	var u2 := PackedVector2Array()
 	var cu := PackedFloat32Array()
+	var c1 := PackedFloat32Array()
+	var src_c1: PackedFloat32Array = arrays[Mesh.ARRAY_CUSTOM1]
 	var src_n: PackedVector3Array = arrays[Mesh.ARRAY_NORMAL]
 	var src_c: PackedColorArray = arrays[Mesh.ARRAY_COLOR]
 	var src_u1: PackedVector2Array = arrays[Mesh.ARRAY_TEX_UV]
@@ -327,6 +379,7 @@ static func _subset(arrays: Array, indices: PackedInt32Array) -> Array:
 	u1.resize(count)
 	u2.resize(count)
 	cu.resize(count * 4)
+	c1.resize(count * 2)
 	for i in count:
 		var v := used[i]
 		vs[i] = verts[v]
@@ -336,12 +389,15 @@ static func _subset(arrays: Array, indices: PackedInt32Array) -> Array:
 		u2[i] = src_u2[v]
 		for c in 4:
 			cu[i * 4 + c] = src_cu[v * 4 + c]
+		c1[i * 2] = src_c1[v * 2]
+		c1[i * 2 + 1] = src_c1[v * 2 + 1]
 	out[Mesh.ARRAY_VERTEX] = vs
 	out[Mesh.ARRAY_NORMAL] = ns
 	out[Mesh.ARRAY_COLOR] = cs
 	out[Mesh.ARRAY_TEX_UV] = u1
 	out[Mesh.ARRAY_TEX_UV2] = u2
 	out[Mesh.ARRAY_CUSTOM0] = cu
+	out[Mesh.ARRAY_CUSTOM1] = c1
 	out[Mesh.ARRAY_INDEX] = out_idx
 	return out
 
@@ -349,13 +405,14 @@ static func _subset(arrays: Array, indices: PackedInt32Array) -> Array:
 ## Flat walls closing the tunnel at its ends: the cross-section's outline (floor from wall
 ## to wall, then the ceiling back over), filled in, facing into the tunnel. Drawn with the
 ## roof material (strata), with the same vertex data layout.
-static func _end_caps(edge: TunnelEdge, settings: TunnelSettings, profiles: Array[TunnelProfile], origin: Vector3, cap_start: bool, cap_end: bool, lod: int) -> Array:
+static func _end_caps(_edge: TunnelEdge, settings: TunnelSettings, profiles: Array[TunnelProfile], origin: Vector3, cap_start: bool, cap_end: bool, lod: int) -> Array:
 	var verts := PackedVector3Array()
 	var normals := PackedVector3Array()
 	var colours := PackedColorArray()
 	var uvs := PackedVector2Array()
 	var uv2s := PackedVector2Array()
 	var custom := PackedFloat32Array()
+	var custom1 := PackedFloat32Array()
 	var indices := PackedInt32Array()
 	for which in 2:
 		if (which == 0 and not cap_start) or (which == 1 and not cap_end):
@@ -389,9 +446,11 @@ static func _end_caps(edge: TunnelEdge, settings: TunnelSettings, profiles: Arra
 			verts.append(pr.to_world(p * 1.02) - origin + facing * 0.3)
 			normals.append(facing)
 			colours.append(Color(0, 0, 0, 0))
-			uvs.append(Vector2(pr.at + edge.uv_offset + p.y * 0.3, p.x))
+			# Flat metres across and up the wall (seen from inside, x to the right).
+			uvs.append(Vector2(p.x if which == 1 else -p.x, -p.y))
 			uv2s.append(Vector2(w[TunnelSettings.POOLS], 100.0))
 			custom.append_array(PackedFloat32Array([0.0, 0.0, 0.0, 1.0]))
+			custom1.append_array(PackedFloat32Array([p.x, 0.0]))
 		# Wind each triangle so its front faces `facing` (Godot: clockwise from the front).
 		for t in range(0, tris.size(), 3):
 			var a := tris[t] + base
@@ -412,6 +471,7 @@ static func _end_caps(edge: TunnelEdge, settings: TunnelSettings, profiles: Arra
 	out[Mesh.ARRAY_TEX_UV] = uvs
 	out[Mesh.ARRAY_TEX_UV2] = uv2s
 	out[Mesh.ARRAY_CUSTOM0] = custom
+	out[Mesh.ARRAY_CUSTOM1] = custom1
 	out[Mesh.ARRAY_INDEX] = indices
 	return out
 
