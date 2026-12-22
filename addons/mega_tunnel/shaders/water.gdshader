@@ -1,7 +1,7 @@
 shader_type spatial;
 render_mode blend_mix, cull_back, depth_draw_never;
 // The water from NoiseTerrain (https://github.com/JyveAFK/NoisyTerrain, shaders/water.gdshader),
-// used here on the river ribbons and cavern pools. Shallow water is clear and turquoise,
+// used here on the river and its pools. Shallow water is clear and turquoise,
 // deep water dark blue, read from how far the ground is behind the surface.
 
 uniform sampler2D depth_texture : hint_depth_texture, filter_nearest, repeat_disable;

@@ -9,7 +9,7 @@ enum Kind { MAIN, ENTRANCE }
 
 var id: int = 0
 var kind: int = Kind.MAIN
-## The curve the centreline was baked from (empty for junction caverns). Handy for paths.
+## The curve the centreline was baked from. Handy for paths.
 var curve: Curve3D
 var points := PackedVector3Array()
 ## Distance along the tunnel at each point.
