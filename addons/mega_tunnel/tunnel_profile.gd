@@ -291,6 +291,7 @@ func floor_arc(x: float) -> float:
 ## value, up and over to the left foot.
 func roof_arc(phi: float) -> float:
 	_make_arc_tables()
+	_make_roof_lengths()
 	var f := clampf((phi - roof_from) / maxf(roof_to - roof_from, 0.0001), 0.0, 1.0) * float(ROOF_SAMPLES)
 	var i := mini(floori(f), ROOF_SAMPLES - 1)
 	var base := _knots[1][_knots[1].size() - 1].z
@@ -307,7 +308,7 @@ func arc_knots(side: int) -> PackedVector3Array:
 
 ## The ceiling's length from the right foot at ROOF_SAMPLES + 1 even steps of angle.
 func roof_lengths() -> PackedFloat32Array:
-	_make_arc_tables()
+	_make_roof_lengths()
 	return _roof_len
 
 
@@ -335,6 +336,13 @@ func _make_arc_tables() -> void:
 				total += pts[i].distance_to(pts[i - 1])
 			kn.append(Vector3(pts[i].x, pts[i].y, total))
 		_knots.append(kn)
+
+
+## The ceiling's lengths, apart from the floor's: they take a noise lookup per sample, and
+## most pieces are floor only.
+func _make_roof_lengths() -> void:
+	if not _roof_len.is_empty():
+		return
 	_roof_len.resize(ROOF_SAMPLES + 1)
 	var prev := roof_point(roof_from)
 	var run := 0.0

@@ -19,6 +19,11 @@ extends Node3D
 ## riser, sit in the river or lack headroom.
 
 const TILE := 200.0
+## Props drawn only close by are also split across the tunnel into strips this wide (metres):
+## the range is measured to the middle of a MultiMesh, which in a big tunnel can be further
+## from the props by the wall than their range.
+const STRIP := 300.0
+const STRIP_RANGE := 1000.0
 
 enum Cat { COTTAGE, HOUSE, BLOCK, WAREHOUSE, TANKS, STACK, FARMHOUSE, BARN, SILO, SHED, TREE, CONIFER, BUSH, ROCK, SPIRE, REEDS, LAMP, BRIDGE }
 ## Furthest each kind is drawn (metres).
@@ -61,7 +66,29 @@ func shutdown() -> void:
 	_running.clear()
 
 
+## Turns the props' shadows on or off (TunnelWorld.prop_shadows).
+func update_shadows() -> void:
+	for tile: Node3D in _tiles.values():
+		if tile != null:
+			for mmi: MultiMeshInstance3D in tile.get_children():
+				mmi.cast_shadow = _shadow_setting(mmi.get_meta("cat"))
+
+
+func _shadow_setting(cat: int) -> GeometryInstance3D.ShadowCastingSetting:
+	if not _world.prop_shadows or cat == Cat.REEDS or cat == Cat.BUSH:
+		return GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	return GeometryInstance3D.SHADOW_CASTING_SETTING_ON
+
+
 func clear() -> void:
+	# Tiles being placed now belong to the old tunnel: wait for them and drop them.
+	var was_closing := _closing
+	shutdown()
+	_closing = was_closing
+	_results.clear()
+	_wanted.clear()
+	_instances = 0
+	_fields = TunnelFields.new(_settings.seed)
 	for n in _tiles.values():
 		if n != null:
 			(n as Node).queue_free()
@@ -168,6 +195,7 @@ func update(pos: Vector3) -> void:
 	for key in _tiles.keys():
 		if not keep.has(key) and not _running.has(key):
 			if _tiles[key] != null:
+				_instances -= int((_tiles[key] as Node).get_meta("instances", 0))
 				(_tiles[key] as Node).queue_free()
 			_tiles.erase(key)
 	_wanted = keep
@@ -223,6 +251,7 @@ func _collect() -> void:
 		node.name = "Props_%d_%d" % [key.x, key.y]
 		node.position = r.origin
 		add_child(node)
+		var placed := 0
 		var buffers: Dictionary = r.buffers
 		for k in buffers:
 			var cat: int = k.x
@@ -245,10 +274,12 @@ func _collect() -> void:
 			mmi.visibility_range_end = RANGES[cat]
 			mmi.visibility_range_end_margin = RANGES[cat] * 0.1
 			mmi.visibility_range_fade_mode = GeometryInstance3D.VISIBILITY_RANGE_FADE_SELF
-			if cat == Cat.REEDS or cat == Cat.BUSH:
-				mmi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+			mmi.set_meta("cat", cat)
+			mmi.cast_shadow = _shadow_setting(cat)
 			node.add_child(mmi)
-			_instances += count
+			placed += count
+		node.set_meta("instances", placed)
+		_instances += placed
 		_tiles[key] = node
 
 
@@ -258,12 +289,14 @@ class _Placer:
 	var edge: TunnelEdge
 	var settings: TunnelSettings
 	var origin: Vector3
-	var buffers := {}
+	var right: Vector3 # across the tunnel, at the tile's start
+	var buffers := {} # Vector3i(category, variant, strip) -> MultiMesh buffer
 	var count := 0
 	var _profiles := {}
 
 	func add(cat: int, variant: int, p: Vector3, yaw: float, scale: Vector3, tint: float) -> void:
-		var key := Vector2i(cat, variant)
+		var strip := floori((p - origin).dot(right) / STRIP) if RANGES[cat] < STRIP_RANGE else 0
+		var key := Vector3i(cat, variant, strip)
 		if not buffers.has(key):
 			buffers[key] = PackedFloat32Array()
 		# Scale in the prop's own axes, then turn it (a bridge's length must stay across the river).
@@ -285,6 +318,17 @@ class _Placer:
 			pr = TunnelProfile.make(edge, settings, float(k))
 			_profiles[k] = pr
 		return pr
+
+	## A spot in the shallows or on the wet edge of the river at (along, across), or NAN if the
+	## water there is too deep or too far.
+	func water_edge(along: float, across: float) -> Vector3:
+		var pr := profile(along)
+		if pr != null and absf(across) < pr.ch:
+			var y := pr.floor_y(across)
+			var above_water := y + pr.fd + settings.water_below_floor
+			if above_water > -0.8 and above_water < 0.6:
+				return pr.to_world(Vector2(across, y))
+		return Vector3(NAN, NAN, NAN)
 
 	## The ground under (along, across), or NAN if a footprint `half` metres either side
 	## (across) would not sit on one terrace (clear of its road unless `on_road`), or there is
@@ -311,6 +355,7 @@ func _place(key: Vector3i, edge: TunnelEdge) -> void:
 	pl.edge = edge
 	pl.settings = _settings
 	pl.origin = origin
+	pl.right = edge.right_at(s0)
 	var rng := RandomNumberGenerator.new()
 	rng.seed = _settings.hash3(edge.id & 0xFFFFFF, key.y, 300)
 	_residential(pl, rng, s0, s1)
@@ -507,11 +552,11 @@ func _nature(pl: _Placer, rng: RandomNumberGenerator, s0: float, s1: float) -> v
 						if not is_nan(g.x):
 							pl.add(Cat.LAMP, 0, g, _facing_river(edge, a, signf(u)), Vector3.ONE, 1.0)
 				TunnelSettings.POOLS:
-					if absf(off_river) < 7.0 and rng.randf() < 0.55 * dens:
-						var g := pl.ground(a, u, 6.0, 3.0)
-						if not is_nan(g.x):
+					var shallows := pl.water_edge(a, u)
+					if not is_nan(shallows.x):
+						if rng.randf() < 0.55 * dens:
 							var h := rng.randf_range(1.2, 2.4)
-							pl.add(Cat.REEDS, rng.randi() % _meshes[Cat.REEDS].size(), g - Vector3(0, 0.1, 0), rng.randf() * TAU, Vector3(h * 1.5, h, h * 1.5), rng.randf_range(0.85, 1.1))
+							pl.add(Cat.REEDS, rng.randi() % _meshes[Cat.REEDS].size(), shallows - Vector3(0, 0.1, 0), rng.randf() * TAU, Vector3(h * 1.5, h, h * 1.5), rng.randf_range(0.85, 1.1))
 					elif off_river > 7.0 and rng.randf() < 0.05:
 						var g := pl.ground(a, u, 6.0, 6.0)
 						if not is_nan(g.x):

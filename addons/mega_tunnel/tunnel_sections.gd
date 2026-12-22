@@ -10,7 +10,8 @@ extends Node3D
 ## built; when something in it needs more detail again, its parts are rebuilt first (hidden)
 ## and swap in together when the block goes.
 ##
-## Build order: missing parts first, then ones that need more detail, then less, then blocks;
+## Build order: missing parts (and blocks with nothing on screen yet, whose parts are not
+## built separately) first, then ones that need more detail, then less, then other blocks;
 ## within each, nearest first, with what is in front counting as three times closer and what
 ## is behind as three times further. The order is worked out again whenever the target moves
 ## `reselect_distance` metres or the view turns more than `resort_degrees`. At most
@@ -67,6 +68,7 @@ class _Block:
 	var k1: int = 0
 	var wanted := false
 	var dirty := true          # needs (re)building
+	var hole := false          # some of it has nothing on screen yet
 	var node: MeshInstance3D
 	var gap: float = 0.0
 
@@ -214,8 +216,9 @@ func update(pos: Vector3, view_dir: Vector3) -> void:
 		_sort(pos, view_dir)
 	elif _queue.size() > 1 and _sorted_dir.dot(view_dir) < cos(deg_to_rad(resort_degrees)):
 		_sort(pos, view_dir)
-	_start_jobs()
+	# Collect first, so a finished job's place is filled in the same frame.
 	_collect()
+	_start_jobs()
 
 
 ## How far sections are drawn: the world's view_distance, further in the bigger tunnels
@@ -328,7 +331,10 @@ func _select(pos: Vector3) -> void:
 	for key: Vector3i in _sections:
 		var sec: _Section = _sections[key]
 		if not sec.merged and sec.lod != sec.want and not _running.has(key):
-			_queue.append(key)
+			# Its block is about to draw it: don't build it twice.
+			var own := _block_of(sec)
+			if own == null or not own.wanted or own.node != null:
+				_queue.append(key)
 	for key: Vector3i in _blocks:
 		var bl: _Block = _blocks[key]
 		if bl.wanted and bl.dirty and not _running.has(key):
@@ -362,6 +368,7 @@ func _update_blocks(block_keys: Dictionary) -> void:
 					gap = minf(gap, sec.gap)
 		bl.wanted = wanted
 		bl.gap = gap
+		bl.hole = false
 		for k in range(bl.k0, bl.k1 + 1):
 			for part in TunnelSectionMesher.PART_COUNT:
 				var sec: _Section = _sections.get(_part_key(bl.edge, k, bl.stretch, part))
@@ -372,6 +379,8 @@ func _update_blocks(block_keys: Dictionary) -> void:
 				elif not wanted and sec.merged:
 					sec.merged = false
 					sec.lod = -1
+				if bl.node == null and sec.lod == -1:
+					bl.hole = true
 	for key: Vector3i in _blocks.keys():
 		var bl: _Block = _blocks[key]
 		if not block_keys.has(key) and not _running.has(key):
@@ -442,9 +451,9 @@ func _sort(pos: Vector3, view_dir: Vector3) -> void:
 	var urgency := {}
 	for key: Vector3i in _queue:
 		if key.y < 0:
-			# A block: after everything else, nearest first.
+			# A block: with the missing parts if it fills a hole, else after everything else.
 			var bl: _Block = _blocks.get(key)
-			urgency[key] = -(3.0e6 + (bl.gap if bl != null else 0.0))
+			urgency[key] = -((0.0 if bl != null and bl.hole else 3.0e6) + (bl.gap if bl != null else 0.0))
 			continue
 		var sec: _Section = _sections[key]
 		var to := sec.box.get_center() - pos
@@ -538,7 +547,7 @@ func _build(key: Vector3i, edge: TunnelEdge, s0: float, s1: float, lod: int, sha
 	var t0 := Time.get_ticks_usec()
 	var res := TunnelSectionMesher.build(edge, _settings, s0, s1, lod, shafts, (ends & 1) != 0, (ends & 2) != 0, (ends & 4) != 0, (ends & 8) != 0, part)
 	var made := _mesh_from_roles(_role_arrays(res))
-	var out := {"key": key, "lod": lod, "mesh": made[0], "roles": made[1], "origin": res.get("origin", Vector3.ZERO),
+	var out := {"key": key, "lod": lod, "mesh": made[0], "roles": made[1], "origin": res.get("origin", Vector3.ZERO), "shafts": shafts,
 		"ms": float(Time.get_ticks_usec() - t0) / 1000.0, "vertices": made[2]}
 	_mutex.lock()
 	_results.append(out)
@@ -682,6 +691,9 @@ func _collect() -> void:
 			sec.node.set_instance_shader_parameter("debug_lod", float(r.lod))
 		var lod: int = r.lod
 		sec.lod = lod
+		var built_with: PackedVector4Array = r.shafts
+		if built_with != _shafts and (_touches(sec.box, built_with) or _touches(sec.box, _shafts)):
+			sec.lod = -2 # A shaft came, went or moved while it was building: build it again.
 		if _world.collision and lod == 0 and mesh != null:
 			var body := StaticBody3D.new()
 			var shape := CollisionShape3D.new()
@@ -716,6 +728,8 @@ func _collect_block(key: Vector3i, r: Dictionary, mesh: ArrayMesh) -> void:
 			var sec: _Section = _sections.get(_part_key(bl.edge, k, bl.stretch, part))
 			if sec != null:
 				_merge_part(sec)
+	if bl.dirty and not _queue.has(key):
+		_queue.append(key) # A shaft changed while it was building.
 
 
 ## The terraced profile at a network-local point if it lies in a section's stretch:

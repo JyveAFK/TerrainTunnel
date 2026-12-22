@@ -101,7 +101,9 @@ edge id and `at` (value noise per side and along), so neighbouring pieces agree 
 shared ring. The mesher samples rings every step (2 m x 2^lod) along a 64 m piece; each strip
 (channel, each shelf, each riser, roof) has its own vertices so creases stay sharp, and its
 triangles are flipped to face the tunnel's centre. Skirt rings at both ends of a piece dip
-outwards to hide cracks between LODs. Roof quads within a shaft's radius are dropped.
+outwards to hide cracks between LODs. Roof quads a
+shaft reaches are split into cells of a sixth of its radius and the cells inside it dropped, so
+the hole is the same at every LOD.
 The oval: the roof radius at angle phi is the ellipse's (half-width x stretch, half-height r),
 with the stretch eased to 1 by the taper. Each piece is built in 5 parts (per side: channel
 and the lower half of the shelves, the upper half; then the roof with ribs and end walls),
@@ -145,6 +147,9 @@ rates:
   (6.9 s before far blocks and the per-frame cap, same run), flight at 60 m/s worst frame
   22.8 ms (21.6 ms before), 99% detail near the camera; 742 parts on screen drawn as 235
   meshes (far blocks). Headless has no GPU, so the draw-call saving doesn't show here.
+- After the December 22 speed-ups (same machine, run one after the other): first load 5.0 s
+  instead of 8.8 s; at the demo start 3.1 million triangles a frame with `prop_shadows` off,
+  10.1 million with it on.
 - End wall scene and entrance gate scene: placed at the right spots with +Z out of the
   tunnel, `fit_tunnel` called with the tunnel's size (scratch headless test).
 - Renders checked by eye (lavapipe): strata walls, river, town with lit windows, trees, LOD layout

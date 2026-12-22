@@ -103,7 +103,8 @@ burst of finished parts doesn't stall a frame while you move. Far away, where ev
 a piece is at the coarsest level, `far_merge` (8) pieces are merged into one mesh per
 material (a block), so the far tunnel is a few dozen draw calls instead of hundreds (the
 stream test: 742 parts on screen drawn as 235 meshes). A block is replaced by its parts again
-as you come near. 1 = no merging.
+as you come near. Parts a block is about to draw aren't built on their own first. 1 = no
+merging.
 
 **Performance against looks** (all on `TunnelSettings`, group "Sections"; every one is safe
 to change and call `regenerate()`):
@@ -167,12 +168,17 @@ stretch is bare rock.
 | Bare rock | rubble | boulders, stalagmite spires |
 
 Props are placed in 200 m tiles along the terraced stretches within `prop_distance`, on worker
-threads, as one `MultiMeshInstance3D` per mesh per tile with visibility ranges. Props go on
+threads, as one `MultiMeshInstance3D` per mesh per tile with visibility ranges (bushes, lamps
+and reeds, drawn only close by, are also split into 300 m strips across). Props go on
 the terraces: in towns, tall blocks on the low shelves by the river, houses higher up and
 cottages on the top shelves, with lamps along the roads; industry and parks spread over the
 shelves the same way. Every prop is checked against the cross-section: it must fit on one
 shelf, keep off the road, and have headroom under the roof. Use `prop_set` (a
 `TunnelPropSet`) for your own meshes.
+
+`prop_shadows` is off by default: most of the triangles drawn would be for prop shadows, and
+those only show where sunlight gets in. Turn it on if you want buildings and trees under a
+skylight or by an entrance to cast them; it can be switched while running.
 
 **River**: the water is NoiseTerrain's water shader, on a level ribbon down the channel (in
 256 m tiles near the target).
@@ -199,7 +205,8 @@ a floor material of your own replaces those too.
 dark), warped (`strata_warp`) and dipping (`strata_tilt`), with thin sub-layers, a dark seam at
 the base of each layer, soot on the ceiling, grain and bumps. The floor takes the biome's
 ground. All colours are uniforms. Group "unwrap": `use_unwrap` samples the grain and bumps
-with the walls' UVs instead of triplanar (one texture read instead of three);
+with the walls' UVs instead of triplanar (one texture read instead of three; the `rock_unwrap`
+checkbox on `TunnelWorld` switches this for the built-in material);
 `strata_follow_unwrap` runs the layers round the section instead of by world height;
 `rock_texture` (+ `rock_texture_strength`, `rock_texture_tiling` in metres, `rock_normal`,
 `rock_normal_strength`) lays your own tiling rock texture over the walls. To change these on

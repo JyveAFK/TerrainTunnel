@@ -83,11 +83,27 @@ signal progress(done: int, total: int)
 @export var water: bool = true
 ## The rock casts shadows from both sides, so the sun only gets in through the skylights.
 @export var rock_shadows: bool = true
+## The built-in rock shader reads its grain and bumps with the walls' UVs instead of from three
+## sides: far fewer texture reads, with a slightly different look. Can be switched while
+## running. (Your own materials are left alone.)
+@export var rock_unwrap: bool = false:
+	set(v):
+		rock_unwrap = v
+		if _rock_mat != null:
+			_rock_mat.set_shader_parameter("use_unwrap", v)
 
 @export_group("Props")
 @export var props: bool = true
 ## Props are made within this distance (metres along the tunnel's bounding box).
 @export var prop_distance: float = 3000.0
+## Buildings, trees and other props cast shadows. Slow (most of the triangles drawn are then
+## for prop shadows), and only seen where sunlight gets in: under a skylight shaft or by an
+## entrance. Can be switched while running.
+@export var prop_shadows: bool = false:
+	set(v):
+		prop_shadows = v
+		if _props != null:
+			_props.update_shadows()
 ## Your own meshes for the props (empty = the built-in placeholders).
 @export var prop_set: TunnelPropSet
 
@@ -122,6 +138,7 @@ var _select_field: TunnelField
 var _select_field_at := Vector3(INF, INF, INF)
 var _closing := false
 var _roof_mat: Material
+var _rock_mat: ShaderMaterial # the built-in rock shader, null if both slots are filled
 var _floor_mat: Material
 var _water_mat: Material
 var _water: TunnelWater
@@ -258,16 +275,32 @@ func _place_end_scenes() -> void:
 
 ## Throws away everything built (after a settings change, say) and starts again.
 func regenerate() -> void:
+	_stop_jobs() # they read the settings
 	settings.prepare()
 	network.clear()
-	_update_band()
+	_update_rock_material()
 	_rebuild_entrances()
-	_place_end_scenes()
-	_invalidate()
+
+
+## Waits for every worker job and drops what they made.
+func _stop_jobs() -> void:
+	_finish_select_task(false)
+	var was_closing := _closing
+	_closing = true # jobs that haven't started yet return at once
+	for key: Vector4i in _running:
+		if _running[key] >= 0:
+			WorkerThreadPool.wait_for_task_completion(_running[key])
+	_closing = was_closing
+	_running.clear()
+	_results.clear()
+	if _sections != null:
+		_sections.clear()
+	if _props != null:
+		_props.clear()
 
 
 func _invalidate() -> void:
-	_finish_select_task(false)
+	_stop_jobs()
 	for key: Vector4i in _chunks.keys():
 		var node: MeshInstance3D = _chunks[key]
 		if node != null:
@@ -281,13 +314,9 @@ func _invalidate() -> void:
 	_covered.clear()
 	_select_at = Vector3(INF, INF, INF)
 	_select_field = null
-	if _sections != null:
-		_sections.clear()
-		_push_shafts()
+	_push_shafts()
 	if _water != null:
 		_water.clear()
-	if _props != null:
-		_props.clear()
 
 
 # ------------------------------------------------------------------ public helpers
@@ -513,8 +542,8 @@ func _process(_delta: float) -> void:
 	if _select_task < 0 and (_select_at.x == INF or pos.distance_to(_select_at) > reselect_distance):
 		network.ensure(pos, view_distance)
 		_select(pos)
-	_start_jobs()
 	_collect()
+	_start_jobs()
 	if _sections != null:
 		_sections.update(pos, _last_view_dir)
 	if _water != null:
@@ -1031,10 +1060,9 @@ func _make_materials() -> void:
 		built_in.shader = load("res://addons/mega_tunnel/shaders/tunnel_rock.gdshader")
 		built_in.set_shader_parameter("detail_noise", grey)
 		built_in.set_shader_parameter("detail_normal", bumps)
-		built_in.set_shader_parameter("channel_half_width", settings.channel_width())
-		built_in.set_shader_parameter("pool_widening", settings.pool_widening)
-		built_in.set_shader_parameter("field_seed", settings.seed)
-		built_in.set_shader_parameter("road_width", settings.road_width)
+		built_in.set_shader_parameter("use_unwrap", rock_unwrap)
+		_rock_mat = built_in
+		_update_rock_material()
 	_roof_mat = roof_material if roof_material != null else built_in
 	_floor_mat = floor_material if floor_material != null else built_in
 	_rib_mat = rib_material
@@ -1050,6 +1078,16 @@ func _make_materials() -> void:
 		w.shader = load("res://addons/mega_tunnel/shaders/water.gdshader")
 		w.set_shader_parameter("wave_normal", bumps)
 		_water_mat = w
+
+
+## Gives the built-in rock shader the settings it paints from.
+func _update_rock_material() -> void:
+	if _rock_mat == null:
+		return
+	_rock_mat.set_shader_parameter("channel_half_width", settings.channel_width())
+	_rock_mat.set_shader_parameter("pool_widening", settings.pool_widening)
+	_rock_mat.set_shader_parameter("field_seed", settings.seed)
+	_rock_mat.set_shader_parameter("road_width", settings.road_width)
 
 
 ## Fills the cutout uniforms (see shaders/tunnel_cutout.gdshaderinc) on these materials,
