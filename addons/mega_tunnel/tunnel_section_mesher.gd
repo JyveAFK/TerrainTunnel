@@ -464,14 +464,13 @@ static func _end_caps(_edge: TunnelEdge, settings: TunnelSettings, profiles: Arr
 		var facing := fwd if which == 0 else -fwd
 		var outline := PackedVector2Array()
 		var steps := maxi(48 >> mini(lod, 2), 12)
-		# Floor, left wall foot to right wall foot.
-		var left := -pr.foot[0].x
-		var right := pr.foot[1].x
-		for i in steps + 1:
-			var x := lerpf(left + 0.01, right - 0.01, float(i) / float(steps))
-			var fy := pr.floor_y(x)
-			if not is_nan(fy):
-				outline.append(Vector2(x, fy))
+		# Floor, left wall foot to right wall foot, through every corner of the terraces: a
+		# straight line past a corner would leave a gap over the lower terrace.
+		var floor_left := pr.arc_knots(0)
+		for i in range(floor_left.size() - 1, 0, -1):
+			outline.append(Vector2(-floor_left[i].x, floor_left[i].y))
+		for k in pr.arc_knots(1):
+			outline.append(Vector2(k.x, k.y))
 		# Ceiling, right foot back over to the left foot.
 		for i in range(1, steps * 2):
 			var phi := lerpf(pr.roof_from, pr.roof_to, float(i) / float(steps * 2))

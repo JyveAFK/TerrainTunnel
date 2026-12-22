@@ -26,7 +26,7 @@ way they are, how the maths works, and what has been checked: [HANDOFF.md](HANDO
 | `tunnel_network.gd` | Makes the path, radius, biome zones and terraced stretch. | Settings, edge, opening |
 | `tunnel_edge.gd` | The tunnel's data along its length, and lookups on it. | Made by network |
 | `tunnel_profile.gd` | One cross-section: river, shelves, risers, ramps, roads, roof, and the UV unwrap lengths. | Edge, settings; used by sections and props |
-| `tunnel_sections.gd` | Section streaming: detail levels, build queue, merged far blocks. | Section mesher, `TunnelWorld` |
+| `tunnel_sections.gd` | Section streaming: detail levels, build queue, merged far blocks, the cache of pieces left behind. | Section mesher, `TunnelWorld` |
 | `tunnel_section_mesher.gd` | Builds one piece as a mesh, plus ribs, end walls and shaft holes. | Profile |
 | `tunnel_field.gd`, `tunnel_mesher.gd` | The distance field and its surface-nets mesh, round an entrance mouth only. | Edge, opening |
 | `tunnel_entrance.gd`, `tunnel_opening.gd` | The entrance node (with its gate scene) and the rock collar's maths. | World, network |
@@ -62,6 +62,7 @@ from SolarPunkGlider) and `industry_placeholders.gd` (made here, using the town 
 | `check_scripts.gd` | Every script loads |
 | `bench_field.gd` | Section build times (sections, despite its name) |
 | `stream_test.gd` | First load, then a flight: frame times and detail |
+| `cache_test.gd` | Goes away and comes back, with the piece cache off and on: what is rebuilt |
 | `screenshot.gd` | Renders views to `user://shots` (needs a display) |
 | `build_demo.gd` | Rebuilds the demo scenes |
 

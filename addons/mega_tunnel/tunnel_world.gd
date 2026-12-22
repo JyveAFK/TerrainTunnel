@@ -44,6 +44,15 @@ signal progress(done: int, total: int)
 ## Finished tunnel meshes added to the scene per frame at most (the rest wait for the next
 ## frame). Lower = smoother frames while moving, higher = the tunnel fills in sooner.
 @export_range(1, 64) var sections_per_frame: int = 8
+## Keeps the meshes of tunnel pieces you leave behind (and their other detail levels), so they
+## are there at once when you come back instead of being built again. Costs graphics memory.
+@export var cache_sections: bool = true:
+	set(v):
+		cache_sections = v
+		if not v and _sections != null:
+			_sections.clear_cache()
+## Most memory the kept pieces may use (megabytes, an estimate). The longest unused go first.
+@export_range(0.0, 2048.0, 1.0, "or_greater") var cache_memory_mb: float = 100.0
 ## Above this speed (m/s) the finest level is skipped, and one more level for each doubling,
 ## as nobody sees 2 m detail flash past and it can't be built fast enough anyway.
 ## 0 = always full detail.

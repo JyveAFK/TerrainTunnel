@@ -113,6 +113,10 @@ least r / 60 wide. Floor and roof are separate surfaces (floor/roof materials).
 with 12% hysteresis, shares the job limit with the SDF chunks, and re-sorts when the view
 turns > 15°.
 
+**Section cache.** What `_build` returns stays with the part or block showing it (`built`). When
+it goes off screen it moves to `_cache` by (key, level); `_reuse_cached()` takes wanted ones back
+right after each selection. Any shaft change or `clear()` empties it.
+
 **Mesher.** Grid of (n + 3)^3 samples (one cell past the chunk on each side). Coarse pass on
 block corners (4 cells); a block whose corners are all one sign and far enough (more than half a
 block diagonal x 1.35) is filled without sampling. Surface nets; quads only from active cells.
