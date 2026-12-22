@@ -16,6 +16,10 @@ extends Node3D
 ## is behind as three times further. The order is worked out again whenever the target moves
 ## `reselect_distance` metres or the view turns more than `resort_degrees`. At most
 ## TunnelWorld.sections_per_frame finished meshes are added per frame.
+##
+## With TunnelWorld.cache_sections, meshes that go off screen (out of range, replaced by
+## another level, or swapped for a block) are kept, up to cache_memory_mb, the longest unused
+## dropped first. One that is wanted again is shown straight away instead of being rebuilt.
 
 ## Turning the view this far (degrees) re-sorts the build queue.
 @export var resort_degrees: float = 15.0
@@ -40,6 +44,9 @@ var _built := 0
 var _build_ms := 0.0
 var _ms_max := 0.0
 var _vertices := 0
+var _cache := {}           # Vector4i(key, level) -> build result (see _build), longest unused first
+var _cache_bytes := 0
+var _reused := 0
 var _caps := true
 
 
@@ -56,6 +63,7 @@ class _Section:
 	var want: int = 0          # level wanted now
 	var lod: int = -1          # level on screen (-1 = nothing yet, -2 = rebuild at its level)
 	var node: MeshInstance3D
+	var built := {}            # the build result on screen (see _build)
 	var gap: float = 0.0       # metres from the target to the box at the last selection
 	var merged := false        # drawn by its block instead
 
@@ -70,6 +78,7 @@ class _Block:
 	var dirty := true          # needs (re)building
 	var hole := false          # some of it has nothing on screen yet
 	var node: MeshInstance3D
+	var built := {}            # the build result on screen (see _build_block)
 	var gap: float = 0.0
 
 
@@ -106,6 +115,7 @@ func clear() -> void:
 	_sections.clear()
 	_blocks.clear()
 	_queue.clear()
+	clear_cache()
 	_vertices = 0
 	_mutex.lock()
 	_results.clear()
@@ -118,6 +128,8 @@ func clear() -> void:
 func set_shafts(shafts: PackedVector4Array) -> void:
 	var old := _shafts
 	_shafts = shafts
+	if old != shafts:
+		clear_cache()
 	for key: Vector3i in _sections:
 		var sec: _Section = _sections[key]
 		if _touches(sec.box, old) or _touches(sec.box, shafts):
@@ -183,7 +195,8 @@ func get_stats() -> Dictionary:
 		"sections_merged": merged, "section_blocks": blocks, "section_meshes": meshes + blocks,
 		"section_queue": _queue.size(), "sections_built": _built,
 		"section_avg_ms": snappedf(_build_ms / maxf(float(_built), 1.0), 0.1), "section_max_ms": snappedf(_ms_max, 0.1),
-		"section_vertices": _vertices}
+		"section_vertices": _vertices, "sections_cached": _cache.size(),
+		"section_cache_mb": snappedf(float(_cache_bytes) / 1048576.0, 0.1), "sections_reused": _reused}
 
 
 ## Level on screen and level wanted for the river and lower terraces (the inner parts, the
@@ -323,6 +336,7 @@ func _select(pos: Vector3) -> void:
 		if not seen.has(key) and not _running.has(key):
 			var sec: _Section = _sections[key]
 			if sec.node != null:
+				_retire_part(sec)
 				_vertices -= int(sec.node.get_meta("vertices", 0))
 				sec.node.queue_free()
 			_sections.erase(key)
@@ -339,6 +353,7 @@ func _select(pos: Vector3) -> void:
 		var bl: _Block = _blocks[key]
 		if bl.wanted and bl.dirty and not _running.has(key):
 			_queue.append(key)
+	_reuse_cached()
 
 
 ## Works out which blocks are wanted: all their pieces in range with every part wanted at the
@@ -386,6 +401,7 @@ func _update_blocks(block_keys: Dictionary) -> void:
 		if not block_keys.has(key) and not _running.has(key):
 			bl.wanted = false
 			if bl.node != null:
+				_retire_block(bl)
 				_vertices -= int(bl.node.get_meta("vertices", 0))
 				bl.node.queue_free()
 			_blocks.erase(key)
@@ -396,6 +412,7 @@ func _update_blocks(block_keys: Dictionary) -> void:
 func _merge_part(sec: _Section) -> void:
 	sec.merged = true
 	if sec.node != null:
+		_retire_part(sec)
 		_vertices -= int(sec.node.get_meta("vertices", 0))
 		sec.node.queue_free()
 		sec.node = null
@@ -422,10 +439,93 @@ func _retire_blocks() -> void:
 				var sec: _Section = _sections.get(_part_key(bl.edge, k, bl.stretch, part))
 				if sec != null and sec.node != null:
 					sec.node.visible = true
+		_retire_block(bl)
 		_vertices -= int(bl.node.get_meta("vertices", 0))
 		bl.node.queue_free()
 		bl.node = null
 		bl.dirty = true
+
+
+# ------------------------------------------------------------------ the cache
+
+## Forgets every kept mesh.
+func clear_cache() -> void:
+	_cache.clear()
+	_cache_bytes = 0
+
+
+## Keeps the mesh a part is about to stop showing (unless a shaft has changed it since).
+func _retire_part(sec: _Section) -> void:
+	if not sec.built.is_empty() and _shafts_match(sec.box, sec.built.shafts):
+		_keep(sec.built)
+	sec.built = {}
+
+
+## The same for a block.
+func _retire_block(bl: _Block) -> void:
+	if not bl.built.is_empty():
+		var built_with: PackedVector4Array = bl.built.shafts
+		if built_with == _shafts:
+			_keep(bl.built)
+	bl.built = {}
+
+
+## True when a mesh built with those shafts is still right for the ones there are now.
+func _shafts_match(box: AABB, built_with: PackedVector4Array) -> bool:
+	return built_with == _shafts or not (_touches(box, built_with) or _touches(box, _shafts))
+
+
+static func _cache_key(key: Vector3i, lod: int) -> Vector4i:
+	return Vector4i(key.x, key.y, key.z, lod)
+
+
+## Puts a build result in the cache and drops the longest unused ones over the limit.
+func _keep(built: Dictionary) -> void:
+	if not _world.cache_sections or _closing:
+		return
+	var ckey := _cache_key(built.key, built.lod)
+	_drop_cached(ckey)
+	_cache[ckey] = built
+	_cache_bytes += int(built.bytes)
+	var limit := int(_world.cache_memory_mb * 1048576.0)
+	while _cache_bytes > limit and not _cache.is_empty():
+		var oldest: Vector4i = _cache.keys()[0]
+		_drop_cached(oldest)
+
+
+func _drop_cached(ckey: Vector4i) -> void:
+	if _cache.has(ckey):
+		_cache_bytes -= int(_cache[ckey].bytes)
+		_cache.erase(ckey)
+
+
+## Shows everything in the queue that is still in the cache. The meshes are already on the
+## graphics card, so this is not limited per frame like new ones.
+func _reuse_cached() -> void:
+	if _cache.is_empty():
+		return
+	var left: Array[Vector3i] = []
+	var found: Array[Dictionary] = []
+	for key in _queue:
+		var lod := _settings.section_lod_max
+		if key.y >= 0:
+			lod = (_sections[key] as _Section).want
+		var ckey := _cache_key(key, lod)
+		if _cache.has(ckey):
+			# Taken out of the cache before any are shown: showing one can push others out.
+			found.append(_cache[ckey])
+			_drop_cached(ckey)
+		else:
+			left.append(key)
+	_queue = left
+	for built in found:
+		var key: Vector3i = built.key
+		if key.y < 0:
+			(_blocks[key] as _Block).dirty = false
+		_show(built)
+	_reused += found.size()
+	if not found.is_empty():
+		_retire_blocks()
 
 
 ## The block drawing this part's piece, if any.
@@ -524,10 +624,12 @@ static func _role_arrays(res: Dictionary) -> Array:
 	return out
 
 
+## [mesh (or null if there is nothing), the role of each surface, vertices, bytes (about)].
 func _mesh_from_roles(by_role: Array) -> Array:
 	var mesh := ArrayMesh.new()
 	var roles := PackedInt32Array()
 	var vertices := 0
+	var bytes := 0
 	for role in 4:
 		var arrays: Array = by_role[role]
 		if arrays.is_empty():
@@ -535,10 +637,13 @@ func _mesh_from_roles(by_role: Array) -> Array:
 		var flags := 0 if role == 2 else TunnelSectionMesher.CUSTOM_FLAGS
 		mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays, [], {}, flags)
 		roles.append(role)
-		vertices += (arrays[Mesh.ARRAY_VERTEX] as PackedVector3Array).size()
+		var count := (arrays[Mesh.ARRAY_VERTEX] as PackedVector3Array).size()
+		vertices += count
+		# Position, normal, colour, two UVs and the two custom channels: 60 bytes a vertex.
+		bytes += count * 60 + (arrays[Mesh.ARRAY_INDEX] as PackedInt32Array).size() * (2 if count <= 65536 else 4)
 	if roles.is_empty():
-		return [null, roles, 0]
-	return [mesh, roles, vertices]
+		return [null, roles, 0, 0]
+	return [mesh, roles, vertices, bytes]
 
 
 func _build(key: Vector3i, edge: TunnelEdge, s0: float, s1: float, lod: int, shafts: PackedVector4Array, ends: int, part: int) -> void:
@@ -548,7 +653,7 @@ func _build(key: Vector3i, edge: TunnelEdge, s0: float, s1: float, lod: int, sha
 	var res := TunnelSectionMesher.build(edge, _settings, s0, s1, lod, shafts, (ends & 1) != 0, (ends & 2) != 0, (ends & 4) != 0, (ends & 8) != 0, part)
 	var made := _mesh_from_roles(_role_arrays(res))
 	var out := {"key": key, "lod": lod, "mesh": made[0], "roles": made[1], "origin": res.get("origin", Vector3.ZERO), "shafts": shafts,
-		"ms": float(Time.get_ticks_usec() - t0) / 1000.0, "vertices": made[2]}
+		"ms": float(Time.get_ticks_usec() - t0) / 1000.0, "vertices": made[2], "bytes": made[3]}
 	_mutex.lock()
 	_results.append(out)
 	_mutex.unlock()
@@ -578,8 +683,8 @@ func _build_block(key: Vector3i, edge: TunnelEdge, pieces: Array, shafts: Packed
 			if not src.is_empty():
 				merged[role] = _append_arrays(merged[role], src, res_origin - origin)
 	var made := _mesh_from_roles(merged)
-	var out := {"key": key, "lod": lod, "mesh": made[0], "roles": made[1], "origin": origin,
-		"ms": float(Time.get_ticks_usec() - t0) / 1000.0, "vertices": made[2]}
+	var out := {"key": key, "lod": lod, "mesh": made[0], "roles": made[1], "origin": origin, "shafts": shafts,
+		"ms": float(Time.get_ticks_usec() - t0) / 1000.0, "vertices": made[2], "bytes": made[3]}
 	_mutex.lock()
 	_results.append(out)
 	_mutex.unlock()
@@ -668,44 +773,56 @@ func _collect() -> void:
 			var roles: PackedInt32Array = r.roles
 			for i in roles.size():
 				mesh.surface_set_material(i, _material_for(roles[i]))
-		if key.y < 0:
-			_collect_block(key, r, mesh)
-			continue
-		var sec: _Section = _sections.get(key)
-		if sec == null or sec.merged:
-			continue
-		if sec.node == null:
-			sec.node = _new_node("Section_%d_%d_%d" % [key.x, key.y, key.z])
-		else:
-			_vertices -= int(sec.node.get_meta("vertices", 0))
-			for child in sec.node.get_children():
-				child.queue_free()
-		sec.node.mesh = mesh
-		sec.node.position = r.origin
-		sec.node.set_meta("vertices", r.vertices)
-		_vertices += int(r.vertices)
-		# Its block is still on screen while the rest of its parts are rebuilt: stay hidden.
-		var bl := _block_of(sec)
-		sec.node.visible = bl == null or bl.node == null
-		if _world.debug_lods:
-			sec.node.set_instance_shader_parameter("debug_lod", float(r.lod))
-		var lod: int = r.lod
-		sec.lod = lod
-		var built_with: PackedVector4Array = r.shafts
-		if built_with != _shafts and (_touches(sec.box, built_with) or _touches(sec.box, _shafts)):
-			sec.lod = -2 # A shaft came, went or moved while it was building: build it again.
-		if _world.collision and lod == 0 and mesh != null:
-			var body := StaticBody3D.new()
-			var shape := CollisionShape3D.new()
-			shape.shape = mesh.create_trimesh_shape()
-			body.add_child(shape)
-			sec.node.add_child(body)
-		if sec.lod != sec.want and not _queue.has(key):
-			_queue.append(key)
+		_show(r)
 	_retire_blocks()
 
 
-func _collect_block(key: Vector3i, r: Dictionary, mesh: ArrayMesh) -> void:
+## Puts a build result (new or from the cache) on screen.
+func _show(r: Dictionary) -> void:
+	var key: Vector3i = r.key
+	var mesh: ArrayMesh = r.mesh
+	if key.y < 0:
+		_show_block(key, r, mesh)
+		return
+	var sec: _Section = _sections.get(key)
+	if sec == null or sec.merged:
+		return
+	if sec.node == null:
+		sec.node = _new_node("Section_%d_%d_%d" % [key.x, key.y, key.z])
+	else:
+		_retire_part(sec)
+		_vertices -= int(sec.node.get_meta("vertices", 0))
+		for child in sec.node.get_children():
+			child.queue_free()
+	sec.built = r
+	sec.node.mesh = mesh
+	sec.node.position = r.origin
+	sec.node.set_meta("vertices", r.vertices)
+	_vertices += int(r.vertices)
+	# Its block is still on screen while the rest of its parts are rebuilt: stay hidden.
+	var bl := _block_of(sec)
+	sec.node.visible = bl == null or bl.node == null
+	if _world.debug_lods:
+		sec.node.set_instance_shader_parameter("debug_lod", float(r.lod))
+	var lod: int = r.lod
+	sec.lod = lod
+	var built_with: PackedVector4Array = r.shafts
+	if built_with != _shafts and (_touches(sec.box, built_with) or _touches(sec.box, _shafts)):
+		sec.lod = -2 # A shaft came, went or moved while it was building: build it again.
+	if _world.collision and lod == 0 and mesh != null:
+		var body := StaticBody3D.new()
+		var shape := CollisionShape3D.new()
+		if not r.has("shape"):
+			r.shape = mesh.create_trimesh_shape()
+			r.bytes = int(r.bytes) + (r.shape as ConcavePolygonShape3D).get_faces().size() * 12
+		shape.shape = r.shape
+		body.add_child(shape)
+		sec.node.add_child(body)
+	if sec.lod != sec.want and not _queue.has(key):
+		_queue.append(key)
+
+
+func _show_block(key: Vector3i, r: Dictionary, mesh: ArrayMesh) -> void:
 	var bl: _Block = _blocks.get(key)
 	if bl == null:
 		return
@@ -715,7 +832,9 @@ func _collect_block(key: Vector3i, r: Dictionary, mesh: ArrayMesh) -> void:
 	if bl.node == null:
 		bl.node = _new_node("Block_%d_%d_%d" % [key.x, -1 - key.y, key.z])
 	else:
+		_retire_block(bl)
 		_vertices -= int(bl.node.get_meta("vertices", 0))
+	bl.built = r
 	bl.node.mesh = mesh
 	bl.node.position = r.origin
 	bl.node.visible = true

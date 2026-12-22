@@ -106,6 +106,11 @@ stream test: 742 parts on screen drawn as 235 meshes). A block is replaced by it
 as you come near. Parts a block is about to draw aren't built on their own first. 1 = no
 merging.
 
+Pieces you leave are kept for when you come back (`cache_sections`, on by default), up to
+`cache_memory_mb` (100): their meshes show again at once instead of being rebuilt. The longest
+unused are dropped first, and moving a shaft or entrance or calling `regenerate()` empties the
+cache. `get_stats()` has `sections_cached`, `section_cache_mb` and `sections_reused`.
+
 **Performance against looks** (all on `TunnelSettings`, group "Sections"; every one is safe
 to change and call `regenerate()`):
 
@@ -318,6 +323,7 @@ godot --headless --path . --import
 godot --headless --path . -s tools/check_scripts.gd     # every script compiles
 godot --headless --path . -s tools/bench_field.gd       # section build times (-- --size=0..3)
 godot --headless --path . -s tools/stream_test.gd -- --speed=60 --seconds=20   # first load, then a flight
+godot --headless --path . -s tools/cache_test.gd        # there and back, with the piece cache off and on
 godot --path . -s tools/screenshot.gd                   # test shots to user://shots (--noprops, --shaft, --only=name,...)
 godot --headless --path . -s tools/build_demo.gd        # rebuild the demo scenes
 ```
