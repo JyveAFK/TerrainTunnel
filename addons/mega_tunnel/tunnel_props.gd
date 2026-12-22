@@ -13,7 +13,7 @@ extends Node3D
 ## terraces' front edges: city blocks low down, houses higher up, cottages near the top.
 ## Bridges cross the river in towns and industry, and lamps line the town roads.
 ##
-## Placed in tiles along each tunnel's terraced stretches (TILE metres long) on worker
+## Placed in tiles along the tunnel's terraced stretches (TILE metres long) on worker
 ## threads, as one MultiMeshInstance3D per mesh per tile, with visibility ranges. Every prop
 ## is set on the terrace under it (TunnelProfile) and skipped where it would hang over a
 ## riser, sit in the river or lack headroom.

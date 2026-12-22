@@ -1,14 +1,13 @@
 class_name TunnelField
 extends RefCounted
-## The signed distance field of the caves: negative inside the tunnels (air), positive in
+## The signed distance field round an entrance mouth: negative inside the tunnel (air), positive in
 ## the rock. Built for a set of nearby edges; one per job (it keeps per-edge search state,
 ## so it is not shared between threads).
 ##
-## Each tunnel is measured from its centreline: the cross-section is a circle with a flat
+## The tunnel is measured from its centreline: the cross-section is a circle with a flat
 ## floor cut across it (rounded where they meet) and a river channel down the middle. The
-## walls get big lumps and horizontal strata ledges; the floor stays nearly flat. Tunnels,
-## junction caverns and entrance collars are melted together with a smooth
-## minimum, so forks and joins blend.
+## walls get big lumps and horizontal strata ledges; the floor stays nearly flat. The tunnel
+## and the entrance collar are melted together with a smooth minimum, so they blend.
 
 var settings: TunnelSettings
 var edges: Array = []
@@ -251,8 +250,8 @@ func has_sweeps() -> bool:
 
 
 ## How far p lies inside the space a terraced section draws (positive, metres), or outside
-## it (negative). The cave field only draws outside: the junction caverns, forks, entrance
-## mouths and dead ends. Sections own everything within a band round their tunnel's
+## it (negative). The cave field only draws outside: round an entrance
+## mouth. Sections own everything within a band round their tunnel's
 ## centreline between the stretch's ends (plus a metre of overlap).
 func sweep_margin(p: Vector3) -> float:
 	var best := -INF
@@ -277,7 +276,7 @@ func sweep_margin(p: Vector3) -> float:
 
 ## True when terraced sections draw all the cave surface within `half` metres of p (so a
 ## chunk there has nothing left to draw): p sits well inside one tunnel's terraced stretch
-## and no other tunnel, cavern or entrance comes near enough to have surface there.
+## and no entrance comes near enough to have surface there.
 func chunk_covered(p: Vector3, half: float) -> bool:
 	var disp := settings.max_displacement()
 	var owner_found := false

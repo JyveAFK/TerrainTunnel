@@ -3,7 +3,7 @@ class_name TunnelSettings
 extends Resource
 ## The recipe for the tunnel: seed, size and shape, the path, the terraces, the rock and
 ## the biomes. Everything that is generated comes only from these
-## numbers and a world position, so the same seed always gives the same tunnels.
+## numbers and a world position, so the same seed always gives the same tunnel.
 ##
 ## Thread-safe after prepare(): worker threads only read it.
 
@@ -107,7 +107,7 @@ enum Size { SMALL, MEDIUM, LARGE, EXTRA_LARGE }
 @export var cut_margin: float = 25.0
 
 @export_group("Biomes")
-## Biomes come in zones along each tunnel, about this long (metres), blending over
+## Biomes come in zones along the tunnel, about this long (metres), blending over
 ## `biome_blend` metres.
 @export var biome_zone_length: float = 1100.0
 @export var biome_blend: float = 220.0

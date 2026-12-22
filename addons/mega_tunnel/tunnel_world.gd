@@ -1,12 +1,12 @@
 class_name TunnelWorld
 extends Node3D
-## Streams the tunnel network around a target (usually the camera): the terraced tunnel
-## sections, the cave-field chunks at junctions and entrances, the river, and the biome
+## Streams the tunnel around a target (usually the camera): the terraced tunnel
+## sections, the cave-field chunks round an entrance mouth, the river, and the biome
 ## props.
 ##
-## Most of every tunnel is drawn as terraced sections (TunnelSections, TunnelSectionMesher).
-## The cave field (TunnelField) only draws what they don't: junction caverns, forks, side
-## tunnel mouths, entrance mouths and dead ends, as chunks: cubes keyed Vector4i(level, x, y,
+## Nearly all of the tunnel is drawn as terraced sections (TunnelSections, TunnelSectionMesher).
+## The cave field (TunnelField) only draws the rock round an entrance mouth (nothing without
+## an entrance), as chunks: cubes keyed Vector4i(level, x, y,
 ## z); level 0 is `root_size` wide and every level halves it, down to `max_lod`. Only chunks
 ## that surface passes through are made. They are built on worker threads (WorkerThreadPool)
 ## and added a few per frame. An old chunk stays on screen until everything replacing it is
@@ -86,7 +86,7 @@ signal progress(done: int, total: int)
 
 @export_group("Props")
 @export var props: bool = true
-## Props are made within this distance (metres along the tunnels' bounding boxes).
+## Props are made within this distance (metres along the tunnel's bounding box).
 @export var prop_distance: float = 3000.0
 ## Your own meshes for the props (empty = the built-in placeholders).
 @export var prop_set: TunnelPropSet
