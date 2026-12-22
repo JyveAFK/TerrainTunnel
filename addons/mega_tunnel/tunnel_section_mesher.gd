@@ -184,7 +184,8 @@ static func build(edge: TunnelEdge, settings: TunnelSettings, s0: float, s1: flo
 		if not ghost:
 			centres.append(pr.centre - origin)
 			knots = [pr.arc_knots(0), pr.arc_knots(1)]
-			roof_len = pr.roof_lengths()
+			if with_roof:
+				roof_len = pr.roof_lengths()
 			roof_base = knots[1][knots[1].size() - 1].z
 		for t in strips.size():
 			var st := strips[t]
@@ -260,6 +261,8 @@ static func build(edge: TunnelEdge, settings: TunnelSettings, s0: float, s1: flo
 	# Triangles, wound so the front faces the air (Godot: clockwise from the front).
 	var indices := PackedInt32Array()
 	var roof_indices := PackedInt32Array()
+	# Ceiling quads a shaft reaches, as (a, b, d, e, flipped): redrawn finely with the hole cut.
+	var holed: Array[PackedInt32Array] = []
 	var normals := PackedVector3Array()
 	normals.resize(verts.size())
 	# Positions for shading: the skirt rings (first and last) stand in for the ghost rings, the
@@ -286,17 +289,16 @@ static func build(edge: TunnelEdge, settings: TunnelSettings, s0: float, s1: flo
 				var b := a + 1
 				var d := a + ring_size
 				var e := d + 1
-				if st.x == Strip.ROOF and not shafts.is_empty():
-					var cen := (verts[a] + verts[e]) * 0.5 + origin
-					if _in_shaft(cen, shafts):
-						continue
 				var tri: PackedInt32Array
 				if flip:
 					tri = PackedInt32Array([a, d, b, b, d, e])
 				else:
 					tri = PackedInt32Array([a, b, d, b, e, d])
 				if st.x == Strip.ROOF:
-					roof_indices.append_array(tri)
+					if not shafts.is_empty() and _near_shaft(verts[a] + origin, verts[b] + origin, verts[d] + origin, verts[e] + origin, shafts):
+						holed.append(PackedInt32Array([a, b, d, e, 1 if flip else 0]))
+					else:
+						roof_indices.append_array(tri)
 				else:
 					indices.append_array(tri)
 				for q in 2:
@@ -311,11 +313,50 @@ static func build(edge: TunnelEdge, settings: TunnelSettings, s0: float, s1: flo
 	var cap: Array = []
 	if cap_start or cap_end:
 		cap = _end_caps(edge, settings, profiles, origin, cap_start, cap_end, lod)
-	if indices.is_empty() and roof_indices.is_empty():
+	if indices.is_empty() and roof_indices.is_empty() and holed.is_empty():
 		return {}
 	for i in normals.size():
 		var nv := normals[i]
 		normals[i] = nv.normalized() if nv.length_squared() > 0.0 else Vector3.UP
+	# The quads round a shaft, split into small cells (points on the quad's own flat surface,
+	# so its edges still meet its neighbours), less the cells inside the shaft. The hole is the
+	# same size at every level of detail, and the shaft's collar hides its stepped edge.
+	for quad in holed:
+		var a := quad[0]
+		var b := quad[1]
+		var d := quad[2]
+		var e := quad[3]
+		var cell := _hole_cell(shafts)
+		var nx := maxi(1, ceili(maxf(verts[a].distance_to(verts[b]), verts[d].distance_to(verts[e])) / cell))
+		var ny := maxi(1, ceili(maxf(verts[a].distance_to(verts[d]), verts[b].distance_to(verts[e])) / cell))
+		var first := verts.size()
+		for j in ny + 1:
+			var g := float(j) / float(ny)
+			for i in nx + 1:
+				var f := float(i) / float(nx)
+				verts.append(verts[a].lerp(verts[b], f).lerp(verts[d].lerp(verts[e], f), g))
+				normals.append(normals[a].lerp(normals[b], f).lerp(normals[d].lerp(normals[e], f), g).normalized())
+				colours.append(colours[a].lerp(colours[b], f).lerp(colours[d].lerp(colours[e], f), g))
+				uvs.append(uvs[a].lerp(uvs[b], f).lerp(uvs[d].lerp(uvs[e], f), g))
+				uv2s.append(uv2s[a].lerp(uv2s[b], f).lerp(uv2s[d].lerp(uv2s[e], f), g))
+				for c in 4:
+					custom.append(lerpf(lerpf(custom[a * 4 + c], custom[b * 4 + c], f), lerpf(custom[d * 4 + c], custom[e * 4 + c], f), g))
+				for c in 2:
+					custom1.append(lerpf(lerpf(custom1[a * 2 + c], custom1[b * 2 + c], f), lerpf(custom1[d * 2 + c], custom1[e * 2 + c], f), g))
+		for j in ny:
+			for i in nx:
+				var ia := first + j * (nx + 1) + i
+				var ib := ia + 1
+				var id := ia + nx + 1
+				var ie := id + 1
+				if _in_shaft((verts[ia] + verts[ie]) * 0.5 + origin, shafts, cell * 0.5):
+					continue
+				if quad[4] == 1:
+					roof_indices.append_array(PackedInt32Array([ia, id, ib, ib, id, ie]))
+				else:
+					roof_indices.append_array(PackedInt32Array([ia, ib, id, ib, ie, id]))
+	if indices.is_empty() and roof_indices.is_empty() and cap.is_empty():
+		return {}
 	var arrays := []
 	arrays.resize(Mesh.ARRAY_MAX)
 	arrays[Mesh.ARRAY_VERTEX] = verts
@@ -476,11 +517,36 @@ static func _end_caps(_edge: TunnelEdge, settings: TunnelSettings, profiles: Arr
 	return out
 
 
-static func _in_shaft(p: Vector3, shafts: PackedVector4Array) -> bool:
+## True when p is inside a shaft, or within `extra` metres of its side.
+static func _in_shaft(p: Vector3, shafts: PackedVector4Array, extra: float) -> bool:
 	for sh in shafts:
 		var dx := p.x - sh.x
 		var dz := p.z - sh.y
-		if dx * dx + dz * dz < sh.z * sh.z and p.y > sh.w:
+		var reach := sh.z + extra
+		if dx * dx + dz * dz < reach * reach and p.y > sh.w:
+			return true
+	return false
+
+
+## Size (metres) of the cells the ceiling is split into round a shaft.
+static func _hole_cell(shafts: PackedVector4Array) -> float:
+	var smallest := INF
+	for sh in shafts:
+		if sh.z > 0.0:
+			smallest = minf(smallest, sh.z)
+	return clampf(smallest / 6.0, 1.0, 6.0)
+
+
+## True when the quad's box (seen from above) comes within reach of a shaft's hole.
+static func _near_shaft(a: Vector3, b: Vector3, d: Vector3, e: Vector3, shafts: PackedVector4Array) -> bool:
+	var lo := a.min(b).min(d.min(e))
+	var hi := a.max(b).max(d.max(e))
+	var extra := _hole_cell(shafts)
+	for sh in shafts:
+		var dx := sh.x - clampf(sh.x, lo.x, hi.x)
+		var dz := sh.y - clampf(sh.y, lo.z, hi.z)
+		var reach := sh.z + extra
+		if dx * dx + dz * dz < reach * reach and hi.y > sh.w:
 			return true
 	return false
 
