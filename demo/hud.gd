@@ -34,6 +34,7 @@ func _process(delta: float) -> void:
 			_info.kind, _info.along, _info.across, _info.above_floor, _info.biome]
 		if _info.biome == "residential":
 			where += " (%s)" % ("village" if _info.urban < 0.33 else ("town" if _info.urban < 0.66 else "city"))
-	text = "%d fps   %s\nposition %.0f, %.0f, %.0f   speed %.0f m/s\n%s\nchunks on screen %d   waiting %d   built %d (avg %.1f ms)   props %d\nRight mouse or Tab: look   WASD QE: fly   Shift: fast   Wheel: speed" % [
+	text = "%d fps   %s\nposition %.0f, %.0f, %.0f   speed %.0f m/s\n%s\nchunks on screen %d   waiting %d   built %d (avg %.1f ms)   props %d\nbuilding at once %d of %d   late frames %d\nRight mouse or Tab: look   WASD QE: fly   Shift: fast   Wheel: speed" % [
 		Engine.get_frames_per_second(), state, p.x, p.y, p.z, camera.speed, where,
-		world.get_chunk_count(), world.get_pending_count(), world.get_built_count(), world.get_average_build_ms(), world.get_prop_count()]
+		world.get_chunk_count(), world.get_pending_count(), world.get_built_count(), world.get_average_build_ms(), world.get_prop_count(),
+		world.get_builder_limit(), world.get_max_builders(), world.get_late_frame_count()]

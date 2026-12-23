@@ -149,6 +149,21 @@ func prepare() -> void:
 	_prepared = true
 
 
+## A copy for one job to use alone. Godot counts the users of an object, a noise or an array on
+## every script call, and threads sharing them queue up to change those counts. Cheap next to
+## building a piece. Copies every variable, a subclass's too.
+func thread_copy() -> TunnelSettings:
+	var copy: TunnelSettings = get_script().new()
+	for property: Dictionary in get_property_list():
+		if not (property.usage & PROPERTY_USAGE_SCRIPT_VARIABLE):
+			continue
+		var value: Variant = get(property.name)
+		if value is FastNoiseLite:
+			value = value.duplicate()
+		copy.set(property.name, value)
+	return copy
+
+
 func is_prepared() -> bool:
 	return _prepared
 

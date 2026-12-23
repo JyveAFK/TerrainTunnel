@@ -37,7 +37,8 @@ var _meshes: Array = []      # per category: Array of Mesh
 var _material: Material       # buildings, rocks, lamps, bridges
 var _green_material: Material # trees, bushes, reeds
 var _tiles := {}             # Vector3i(edge id, tile, 0) -> Node3D (or null while building)
-var _running := {}           # same key -> task id
+var _running := {}           # same key -> true: handed to the builders and not collected yet
+var _builders := TunnelBuilders.new()
 var _results: Array = []
 var _mutex := Mutex.new()
 var _last := Vector3(INF, INF, INF)
@@ -61,8 +62,7 @@ func setup(world: TunnelWorld, settings: TunnelSettings, prop_set: TunnelPropSet
 
 func shutdown() -> void:
 	_closing = true
-	for key in _running.keys():
-		WorkerThreadPool.wait_for_task_completion(_running[key])
+	_builders.stop()
 	_running.clear()
 
 
@@ -87,6 +87,7 @@ func clear() -> void:
 	_closing = was_closing
 	_results.clear()
 	_wanted.clear()
+	_todo = 0
 	_instances = 0
 	_fields = TunnelFields.new(_settings.seed)
 	for n in _tiles.values():
@@ -102,6 +103,11 @@ func get_instance_count() -> int:
 
 func get_tile_count() -> int:
 	return _tiles.size()
+
+
+## Tiles still being placed (or waiting to be).
+func is_loading() -> bool:
+	return not _running.is_empty() or _todo > 0
 
 
 func _pick(own: Array, fallback: Array) -> Array:
@@ -203,17 +209,21 @@ func update(pos: Vector3) -> void:
 
 
 var _wanted := {}
+var _todo := 0 # Wanted tiles not handed to a builder yet.
 
 
 func _start_jobs(pos: Vector3) -> void:
-	var limit := 2 if _world.use_threads else 0
-	if _wanted.is_empty():
-		return
+	var limit := _world.get_prop_builders() if _world.use_threads else 0
+	_todo = 0
 	var todo: Array = []
 	for key in _wanted:
 		if not _tiles.has(key) and not _running.has(key):
 			todo.append(key)
-	if todo.is_empty():
+	_todo = todo.size()
+	if limit > 0:
+		_builders.run(limit, "Tunnel props") # Also lets extra builders go when there is nothing to hand over.
+	var room := _builders.room(limit)
+	if todo.is_empty() or (room <= 0 if limit > 0 else not _world.is_adding()):
 		return
 	todo.sort_custom(func(a: Vector3i, b: Vector3i) -> bool:
 		var ea: TunnelEdge = _wanted[a]
@@ -225,25 +235,30 @@ func _start_jobs(pos: Vector3) -> void:
 		var s1 := minf(s0 + TILE, edge.length)
 		if limit == 0:
 			_tiles[key] = null
+			_todo -= 1
 			_place(key, edge)
 			_collect()
 			return # One tile per frame without threads.
-		if _running.size() >= limit:
-			return
+		if room <= 0:
+			break
+		room -= 1
 		_tiles[key] = null
-		_running[key] = WorkerThreadPool.add_task(_place.bind(key, edge), false, "Tunnel props")
+		_todo -= 1
+		_running[key] = true
+		_builders.add(_place.bind(key, edge))
+	_builders.run(limit, "Tunnel props")
 
 
 func _collect() -> void:
+	if not _world.is_adding():
+		return
 	_mutex.lock()
 	var ready := _results
 	_results = []
 	_mutex.unlock()
 	for r in ready:
 		var key: Vector3i = r.key
-		if _running.has(key):
-			WorkerThreadPool.wait_for_task_completion(_running[key])
-			_running.erase(key)
+		_running.erase(key)
 		if not _tiles.has(key) or not _wanted.has(key):
 			_tiles.erase(key)
 			continue
@@ -345,15 +360,17 @@ class _Placer:
 		return pr.to_world(Vector2(across, y))
 
 
-func _place(key: Vector3i, edge: TunnelEdge) -> void:
+func _place(key: Vector3i, shared_edge: TunnelEdge) -> void:
 	if _closing:
 		return
+	# Copies of its own: threads calling into the same objects slow each other down.
+	var edge := shared_edge.thread_copy()
 	var s0 := float(key.y) * TILE
 	var s1 := minf(s0 + TILE, edge.length)
 	var origin := edge.point_at(s0)
 	var pl := _Placer.new()
 	pl.edge = edge
-	pl.settings = _settings
+	pl.settings = _settings.thread_copy()
 	pl.origin = origin
 	pl.right = edge.right_at(s0)
 	var rng := RandomNumberGenerator.new()

@@ -15,6 +15,9 @@ extends Node3D
 
 signal progress(done: int, total: int)
 
+## How a tunnel piece gives way to one at another level of detail (see swap_style).
+enum SwapStyle { OFF, FADE, EASE }
+
 @export var settings: TunnelSettings
 ## Chunks, water and props are built around this node. Empty = the current camera.
 @export var target: Node3D
@@ -31,7 +34,13 @@ signal progress(done: int, total: int)
 @export_range(4, 48) var chunk_resolution: int = 16
 
 @export_group("Streaming")
-## Worker jobs at once (0 = CPU threads - 2, between 1 and 6).
+## The frame rate to protect while the tunnel builds. When frames come late, fewer pieces are
+## built at once and finished ones are added less often; it speeds up again when there is room.
+## The first load always runs at full speed. Off = always full speed.
+## This does not cap the frame rate: for a steady 30, also set Engine.max_fps to 30.
+@export_enum("Off:0", "30 fps:30", "60 fps:60") var target_fps: int = 60
+## Most pieces built at once on worker threads (0 = CPU threads - 2, between 1 and 6). Props have
+## up to 2 more.
 @export var max_jobs: int = 0
 @export_range(1, 32) var chunks_per_frame: int = 6
 @export var use_threads: bool = true
@@ -57,6 +66,15 @@ signal progress(done: int, total: int)
 ## as nobody sees 2 m detail flash past and it can't be built fast enough anyway.
 ## 0 = always full detail.
 @export var full_detail_speed: float = 30.0
+
+@export_group("Changing detail")
+## How a tunnel piece gives way to one at another level of detail. Off: in one step. Fade: the old
+## one dissolves into the new. Ease: the old shape moves smoothly into the new one. Fade and Ease
+## work with the built-in rock shader, or one of yours that includes shaders/tunnel_swap.gdshaderinc.
+## Set it before the tunnel starts, or call regenerate() after changing it.
+@export var swap_style: SwapStyle = SwapStyle.OFF
+## How long a Fade or Ease takes (seconds).
+@export_range(0.05, 2.0) var swap_seconds: float = 0.5
 
 @export_group("Materials")
 ## The ceiling and upper walls (also the end walls, the rock round an entrance mouth and the
@@ -136,7 +154,16 @@ var _shown := {}           # key -> true (on screen)
 var _desired := {}         # key -> true
 var _stepping := {}        # key -> true: in-between chunks for refining one level at a time
 var _queue: Array = []     # keys waiting to be built
-var _running := {}         # key -> task id (-1 without threads)
+var _running := {}         # key -> true: handed to the builders and not collected yet
+var _builders := TunnelBuilders.new()
+var _pacer := TunnelPacer.new()
+var _frame_at := 0          # When the last frame started (microseconds).
+var _was_building := false
+var _filled := false        # The first load has something everywhere: pacing starts.
+var _display_fps := 0.0
+var _round := 0             # Frames since finished pieces were last added.
+var _adding := true
+var _swap := TunnelSwap.new()
 var _results: Array = []
 var _mutex := Mutex.new()
 var _candidates := {}      # key -> distance at the chunk's centre (cached surface test)
@@ -182,7 +209,7 @@ func _ready() -> void:
 	_sections = TunnelSections.new()
 	_sections.name = "Sections"
 	add_child(_sections)
-	_sections.setup(self, settings, _floor_mat, _roof_mat, _rib_mat, end_wall_material, end_wall_scene == null)
+	_sections.setup(self, settings, _floor_mat, _roof_mat, _rib_mat, end_wall_material, end_wall_scene == null, _swap)
 	if water:
 		_water = TunnelWater.new()
 		_water.name = "River"
@@ -208,9 +235,7 @@ func _update_band() -> void:
 func _exit_tree() -> void:
 	_closing = true
 	_finish_select_task(false)
-	for key in _running.keys():
-		if _running[key] >= 0:
-			WorkerThreadPool.wait_for_task_completion(_running[key])
+	_builders.stop()
 	_running.clear()
 	if _sections != null:
 		_sections.shutdown()
@@ -288,6 +313,7 @@ func regenerate() -> void:
 	settings.prepare()
 	network.clear()
 	_update_rock_material()
+	_set_up_swaps()
 	_rebuild_entrances()
 
 
@@ -296,9 +322,7 @@ func _stop_jobs() -> void:
 	_finish_select_task(false)
 	var was_closing := _closing
 	_closing = true # jobs that haven't started yet return at once
-	for key: Vector4i in _running:
-		if _running[key] >= 0:
-			WorkerThreadPool.wait_for_task_completion(_running[key])
+	_builders.stop()
 	_closing = was_closing
 	_running.clear()
 	_results.clear()
@@ -323,6 +347,7 @@ func _invalidate() -> void:
 	_covered.clear()
 	_select_at = Vector3(INF, INF, INF)
 	_select_field = null
+	_filled = false
 	_push_shafts()
 	if _water != null:
 		_water.clear()
@@ -503,9 +528,36 @@ func get_average_build_ms() -> float:
 	return _build_ms_total / maxf(float(_built_count), 1.0)
 
 
-## Cave-field chunk jobs running now (TunnelSections shares the job limit with them).
-func get_chunk_jobs_running() -> int:
-	return _running.size()
+## Builders at work on cave-field chunks (TunnelSections shares the limit with them).
+func get_chunk_builder_count() -> int:
+	return _builders.busy()
+
+
+## How many pieces may be built at once right now (see target_fps), and at most.
+func get_builder_limit() -> int:
+	return _pacer.builders(get_max_builders())
+
+
+func get_max_builders() -> int:
+	if not use_threads:
+		return 1
+	return max_jobs if max_jobs > 0 else clampi(OS.get_processor_count() - 2, 1, 6)
+
+
+## How many tiles of props may be placed at once right now: one while the rock is still building
+## or frames come late, else two.
+func get_prop_builders() -> int:
+	return 1 if _pacer.effort < 0.5 or is_loading() else 2
+
+
+## Frames that came late for target_fps while the tunnel was building, since the start.
+func get_late_frame_count() -> int:
+	return _pacer.late_frames
+
+
+## Whether finished pieces are added to the scene in this frame (see target_fps).
+func is_adding() -> bool:
+	return _adding
 
 
 func is_loading() -> bool:
@@ -523,6 +575,8 @@ func get_prop_count() -> int:
 func _process(_delta: float) -> void:
 	if _closing:
 		return
+	_pace()
+	_swap.tick(_delta)
 	var pos := get_target_position()
 	var cam := get_viewport().get_camera_3d()
 	if cam != null:
@@ -559,6 +613,38 @@ func _process(_delta: float) -> void:
 		_water.update(pos)
 	if _props != null:
 		_props.update(pos)
+
+
+## Measures the last frame and sets how hard to work in this one (see TunnelPacer).
+func _pace() -> void:
+	# The real clock: delta is smoothed by Godot, which hides late frames.
+	var now := Time.get_ticks_usec()
+	var frame_ms := float(now - _frame_at) / 1000.0
+	var first := _frame_at == 0
+	_frame_at = now
+	_pacer.target_fps = target_fps
+	if first or Engine.get_process_frames() % 120 == 0:
+		_display_fps = _find_display_fps()
+	# The first load goes at full speed: there is nothing to look at until it is in.
+	if not _filled:
+		_filled = _sections != null and not _sections.has_holes()
+	elif not first:
+		_pacer.update(frame_ms, _was_building, _display_fps)
+	_was_building = is_loading() or (_props != null and _props.is_loading())
+	_round += 1
+	_adding = _round >= _pacer.frames_per_round()
+	if _adding:
+		_round = 0
+
+
+## The most frames per second the frame cap and the screen allow (0 = no limit).
+func _find_display_fps() -> float:
+	var most := float(Engine.max_fps)
+	if DisplayServer.get_name() != "headless" and DisplayServer.window_get_vsync_mode() != DisplayServer.VSYNC_DISABLED:
+		var screen := DisplayServer.screen_get_refresh_rate()
+		if screen > 0.0:
+			most = minf(most, screen) if most > 0.0 else screen
+	return most
 
 
 func _chunk_size(lod: int) -> float:
@@ -643,7 +729,7 @@ func _select(pos: Vector3) -> void:
 	_select_pos = pos
 	var field := _field_for_select(pos)
 	if use_threads:
-		_select_task = WorkerThreadPool.add_task(_select_job.bind(pos, field), false, "Tunnel select")
+		_select_task = WorkerThreadPool.add_task(_select_job.bind(pos, field), true, "Tunnel select")
 	else:
 		_select_job(pos, field)
 		_apply_select()
@@ -833,20 +919,25 @@ static func _parent(key: Vector4i) -> Vector4i:
 
 func _start_jobs() -> void:
 	if not use_threads:
+		if not _adding:
+			return # Easing off to hold target_fps.
 		var start := Time.get_ticks_usec()
 		while not _queue.is_empty():
 			var key: Vector4i = _queue.pop_back()
-			_running[key] = -1
+			_running[key] = true
 			_build(key, _job_edges(key), _job_openings(key))
 			if float(Time.get_ticks_usec() - start) >= main_thread_budget_ms * 1000.0:
 				break
 		return
-	var total := max_jobs if max_jobs > 0 else clampi(OS.get_processor_count() - 2, 1, 6)
-	# Shared with the terraced sections: each side keeps at least one job.
-	var limit := maxi(1, total - (_sections.get_running_count() if _sections != null else 0))
-	while _running.size() < limit and not _queue.is_empty():
+	# Shared with the terraced sections: each side keeps at least one builder.
+	var limit := maxi(1, get_builder_limit() - (_sections.get_builder_count() if _sections != null else 0))
+	var room := _builders.room(limit)
+	while room > 0 and not _queue.is_empty():
 		var key: Vector4i = _queue.pop_back()
-		_running[key] = WorkerThreadPool.add_task(_build.bind(key, _job_edges(key), _job_openings(key)), false, "Tunnel chunk")
+		_running[key] = true
+		_builders.add(_build.bind(key, _job_edges(key), _job_openings(key)))
+		room -= 1
+	_builders.run(limit, "Tunnel chunks")
 
 
 func _job_box(key: Vector4i) -> AABB:
@@ -868,7 +959,11 @@ func _build(key: Vector4i, edges: Array, openings: Array) -> void:
 		return
 	var t0 := Time.get_ticks_usec()
 	var box := _chunk_box(key)
-	var field := TunnelField.new(settings, edges, openings, box.get_center(), true, _job_box(key))
+	# Copies of its own: threads calling into the same objects slow each other down.
+	var own_edges: Array = []
+	for e: TunnelEdge in edges:
+		own_edges.append(e.thread_copy())
+	var field := TunnelField.new(settings.thread_copy(), own_edges, openings, box.get_center(), true, _job_box(key))
 	field.cell_size = box.size.x / float(chunk_resolution)
 	var r := TunnelMesher.build(field, box.position, box.size.x, chunk_resolution)
 	var mesh: ArrayMesh = null
@@ -883,6 +978,8 @@ func _build(key: Vector4i, edges: Array, openings: Array) -> void:
 
 
 func _collect() -> void:
+	if not _adding:
+		return
 	_mutex.lock()
 	var take := mini(chunks_per_frame, _results.size())
 	var ready := _results.slice(0, take)
@@ -892,8 +989,6 @@ func _collect() -> void:
 		return
 	for r in ready:
 		var key: Vector4i = r.key
-		if _running.has(key) and _running[key] >= 0:
-			WorkerThreadPool.wait_for_task_completion(_running[key])
 		_running.erase(key)
 		_batch_done += 1
 		_built_count += 1
@@ -1087,6 +1182,21 @@ func _make_materials() -> void:
 		w.shader = load("res://addons/mega_tunnel/shaders/water.gdshader")
 		w.set_shader_parameter("wave_normal", bumps)
 		_water_mat = w
+	_set_up_swaps()
+
+
+## Gets the materials ready for swap_style.
+func _set_up_swaps() -> void:
+	if _rock_mat != null:
+		# Only the style in use is compiled in: with Off the shader is exactly as it always was, and
+		# only Fade has `discard`, which slows all drawing of the rock a little.
+		var shader: Shader = load("res://addons/mega_tunnel/shaders/tunnel_rock.gdshader")
+		if swap_style != SwapStyle.OFF:
+			var code := shader.code
+			shader = Shader.new()
+			shader.code = code.replace("shader_type spatial;", "shader_type spatial;\n#define " + ("SWAP_FADE" if swap_style == SwapStyle.FADE else "SWAP_EASE"))
+		_rock_mat.shader = shader
+	_swap.setup(swap_style, swap_seconds, [_roof_mat, _floor_mat, end_wall_material] as Array[Material])
 
 
 ## Gives the built-in rock shader the settings it paints from.

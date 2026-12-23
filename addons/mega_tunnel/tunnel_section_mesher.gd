@@ -27,6 +27,8 @@ extends RefCounted
 ##   1 (marks section geometry).
 ## - CUSTOM1: metres across from the middle (straight across, for the built-in floor
 ##   painting), 0.
+## - CUSTOM2, CUSTOM3 (only with TunnelWorld.swap_style EASE): how far the point moves (xyz) to
+##   lie on the same piece 1 and 2 levels coarser, and the packed normal it has there (w).
 
 enum Strip { CHANNEL, SHELF, RISER, ROOF }
 
@@ -92,8 +94,9 @@ static func part_boxes(edge: TunnelEdge, settings: TunnelSettings, s0: float, s1
 
 ## Returns {"floor", "roof" (arrays, or [] if empty), "cap", "rib" (arrays or null),
 ## "origin", "vertices", "triangles"}, or {} if the section is empty. cap_start / cap_end
-## close the tunnel with a flat end wall there.
-static func build(edge: TunnelEdge, settings: TunnelSettings, s0: float, s1: float, lod: int, shafts: PackedVector4Array, rib_start: bool, rib_end: bool, cap_start: bool = false, cap_end: bool = false, part: int = ALL_PARTS) -> Dictionary:
+## close the tunnel with a flat end wall there. easing: store the coarser shapes with
+## each point (see CUSTOM2 above). shape_only: just the grid of points, for _coarser_shape().
+static func build(edge: TunnelEdge, settings: TunnelSettings, s0: float, s1: float, lod: int, shafts: PackedVector4Array, rib_start: bool, rib_end: bool, cap_start: bool = false, cap_end: bool = false, part: int = ALL_PARTS, easing: bool = false, shape_only: bool = false) -> Dictionary:
 	var scale := float(1 << lod)
 	var ds := settings.section_step * scale
 	var step_x := settings.section_across_step * scale
@@ -121,7 +124,12 @@ static func build(edge: TunnelEdge, settings: TunnelSettings, s0: float, s1: flo
 	if with_roof:
 		# The ceiling is far from anyone on the floor: its columns can be wider in a big tunnel.
 		var arc := (mid.roof_to - mid.roof_from) * (mid.r + mid.hw) * 0.5
-		strips.append(Vector4i(Strip.ROOF, 0, 0, maxi(8, ceili(arc / maxf(step_x, (settings.roof_column_size if settings.roof_column_size > 0.0 else mid.r / 60.0) * scale))) + 1))
+		var cols := _roof_columns(settings, mid.r, arc, lod)
+		if easing:
+			# Each level has exactly twice the columns of the next, or the finer ones would cut the
+			# coarser one's corners when they ease into its shape.
+			cols = _roof_columns(settings, mid.r, arc, settings.section_lod_max) << (settings.section_lod_max - lod)
+		strips.append(Vector4i(Strip.ROOF, 0, 0, cols + 1))
 	else:
 		rib_start = false
 		rib_end = false
@@ -318,6 +326,17 @@ static func build(edge: TunnelEdge, settings: TunnelSettings, s0: float, s1: flo
 	for i in normals.size():
 		var nv := normals[i]
 		normals[i] = nv.normalized() if nv.length_squared() > 0.0 else Vector3.UP
+	if shape_only:
+		return {"verts": verts, "normals": normals, "strips": strips, "strip_off": strip_off, "ring_size": ring_size, "stations": stations}
+	# Per coarser level: each point's move onto that level's surface, and its normal there.
+	var moves: Array[PackedVector3Array] = []
+	var looks: Array[PackedVector3Array] = []
+	var coarser := mini(settings.section_lod_max - lod, TunnelSwap.SHAPES) if easing else 0
+	for d in range(1, coarser + 1):
+		var shape := build(edge, settings, s0, s1, lod + d, PackedVector4Array(), false, false, false, false, part, true, true)
+		var found := _coarser_shape(shape, verts, strips, strip_off, ring_size, stations)
+		moves.append(found[0])
+		looks.append(found[1])
 	# The quads round a shaft, split into small cells (points on the quad's own flat surface,
 	# so its edges still meet its neighbours), less the cells inside the shaft. The hole is the
 	# same size at every level of detail, and the shaft's collar hides its stepped edge.
@@ -339,6 +358,13 @@ static func build(edge: TunnelEdge, settings: TunnelSettings, s0: float, s1: flo
 				colours.append(colours[a].lerp(colours[b], f).lerp(colours[d].lerp(colours[e], f), g))
 				uvs.append(uvs[a].lerp(uvs[b], f).lerp(uvs[d].lerp(uvs[e], f), g))
 				uv2s.append(uv2s[a].lerp(uv2s[b], f).lerp(uv2s[d].lerp(uv2s[e], f), g))
+				for level in moves.size():
+					var m := moves[level]
+					var l := looks[level]
+					m.append(m[a].lerp(m[b], f).lerp(m[d].lerp(m[e], f), g))
+					l.append(l[a].lerp(l[b], f).lerp(l[d].lerp(l[e], f), g))
+					moves[level] = m
+					looks[level] = l
 				for c in 4:
 					custom.append(lerpf(lerpf(custom[a * 4 + c], custom[b * 4 + c], f), lerpf(custom[d * 4 + c], custom[e * 4 + c], f), g))
 				for c in 2:
@@ -366,6 +392,8 @@ static func build(edge: TunnelEdge, settings: TunnelSettings, s0: float, s1: flo
 	arrays[Mesh.ARRAY_TEX_UV2] = uv2s
 	arrays[Mesh.ARRAY_CUSTOM0] = custom
 	arrays[Mesh.ARRAY_CUSTOM1] = custom1
+	for d in moves.size():
+		arrays[Mesh.ARRAY_CUSTOM2 + d] = _pack_shape(moves[d], looks[d])
 	var floor_arrays := _subset(arrays, indices)
 	var roof_arrays := _subset(arrays, roof_indices)
 	var rib: Array = []
@@ -379,6 +407,13 @@ static func build(edge: TunnelEdge, settings: TunnelSettings, s0: float, s1: flo
 	return {"floor": floor_arrays, "roof": roof_arrays, "cap": cap if not cap.is_empty() else null,
 		"rib": rib if not rib.is_empty() else null, "origin": origin, "vertices": verts.size(),
 		"triangles": (indices.size() + roof_indices.size()) / 3}
+
+
+## Columns round the ceiling (`arc` metres of it) at a level of detail.
+static func _roof_columns(settings: TunnelSettings, radius: float, arc: float, lod: int) -> int:
+	var scale := float(1 << lod)
+	var width := settings.roof_column_size if settings.roof_column_size > 0.0 else radius / 60.0
+	return maxi(8, ceili(arc / maxf(settings.section_across_step * scale, width * scale)))
 
 
 ## The vertices `indices` uses, as their own arrays (empty if there are none).
@@ -439,8 +474,94 @@ static func _subset(arrays: Array, indices: PackedInt32Array) -> Array:
 	out[Mesh.ARRAY_TEX_UV2] = u2
 	out[Mesh.ARRAY_CUSTOM0] = cu
 	out[Mesh.ARRAY_CUSTOM1] = c1
+	for channel: int in [Mesh.ARRAY_CUSTOM2, Mesh.ARRAY_CUSTOM3]:
+		if arrays[channel] == null:
+			continue
+		var src_shape: PackedVector4Array = arrays[channel]
+		var shape := PackedVector4Array()
+		shape.resize(count)
+		for i in count:
+			shape[i] = src_shape[used[i]]
+		out[channel] = shape.to_byte_array().to_float32_array()
 	out[Mesh.ARRAY_INDEX] = out_idx
 	return out
+
+
+## Where each point of a piece lies on the same piece at a coarser level (`shape`, from build()
+## with shape_only): [how far it has to move, the normal there].
+static func _coarser_shape(shape: Dictionary, verts: PackedVector3Array, strips: Array[Vector4i], strip_off: PackedInt32Array, ring_size: int, stations: PackedFloat32Array) -> Array[PackedVector3Array]:
+	var to_verts: PackedVector3Array = shape.verts
+	var to_normals: PackedVector3Array = shape.normals
+	var to_strips: Array[Vector4i] = shape.strips
+	var to_off: PackedInt32Array = shape.strip_off
+	var to_size: int = shape.ring_size
+	var to_stations: PackedFloat32Array = shape.stations
+	var move := PackedVector3Array()
+	var look := PackedVector3Array()
+	move.resize(verts.size())
+	look.resize(verts.size())
+	var j := 0
+	for i in stations.size():
+		while j < to_stations.size() - 2 and stations[i] >= to_stations[j + 1]:
+			j += 1
+		var g := (stations[i] - to_stations[j]) / (to_stations[j + 1] - to_stations[j])
+		for t in strips.size():
+			var cols := strips[t].w
+			var to_cols := to_strips[t].w
+			var from := (i + 1) * ring_size + strip_off[t] # + 1: the skirt ring comes first.
+			var to := (j + 1) * to_size + to_off[t]
+			for c in cols:
+				# The river channel's last column is the bank's edge, the rest are even.
+				var at := float(c) / float(cols - 1) * float(to_cols - 1)
+				if strips[t].x == Strip.CHANNEL:
+					at = float(to_cols - 1) if c == cols - 1 else float(c) / float(cols - 2) * float(to_cols - 2)
+				var k := mini(floori(at), to_cols - 2)
+				var f := at - float(k)
+				var a := to + k
+				var b := a + 1
+				var d := a + to_size
+				var e := d + 1
+				# The two triangles of a quad, split from b to d as build() does.
+				var p: Vector3
+				var n: Vector3
+				if f + g <= 1.0:
+					p = to_verts[a] + (to_verts[b] - to_verts[a]) * f + (to_verts[d] - to_verts[a]) * g
+					n = to_normals[a] + (to_normals[b] - to_normals[a]) * f + (to_normals[d] - to_normals[a]) * g
+				else:
+					p = to_verts[e] + (to_verts[d] - to_verts[e]) * (1.0 - f) + (to_verts[b] - to_verts[e]) * (1.0 - g)
+					n = to_normals[e] + (to_normals[d] - to_normals[e]) * (1.0 - f) + (to_normals[b] - to_normals[e]) * (1.0 - g)
+				move[from + c] = p - verts[from + c]
+				look[from + c] = n
+	# The skirts move with the ring they hang from.
+	var last := (stations.size() + 1) * ring_size
+	for i in ring_size:
+		move[i] = move[ring_size + i]
+		look[i] = look[ring_size + i]
+		move[last + i] = move[last - ring_size + i]
+		look[last + i] = look[last - ring_size + i]
+	return [move, look]
+
+
+## Moves and normals as the shader reads them: xyz the move, w the packed normal.
+static func _pack_shape(move: PackedVector3Array, look: PackedVector3Array) -> PackedVector4Array:
+	var out := PackedVector4Array()
+	out.resize(move.size())
+	for i in move.size():
+		var m := move[i]
+		out[i] = Vector4(m.x, m.y, m.z, _pack_normal(look[i]))
+	return out
+
+
+## A direction in one float (which holds 24 bits exactly): folded onto a square, 12 bits a side.
+## Never 0, which means "none stored". Unpacked by swap_normal() in tunnel_swap.gdshaderinc.
+static func _pack_normal(n: Vector3) -> float:
+	n /= maxf(absf(n.x) + absf(n.y) + absf(n.z), 0.000001)
+	var x := n.x
+	var y := n.y
+	if n.z < 0.0:
+		x = (1.0 - absf(n.y)) * (1.0 if n.x >= 0.0 else -1.0)
+		y = (1.0 - absf(n.x)) * (1.0 if n.y >= 0.0 else -1.0)
+	return float(roundi((x * 0.5 + 0.5) * 4095.0) * 4096 + maxi(roundi((y * 0.5 + 0.5) * 4095.0), 1))
 
 
 ## Flat walls closing the tunnel at its ends: the cross-section's outline (floor from wall

@@ -111,6 +111,31 @@ Pieces you leave are kept for when you come back (`cache_sections`, on by defaul
 unused are dropped first, and moving a shaft or entrance or calling `regenerate()` empties the
 cache. `get_stats()` has `sections_cached`, `section_cache_mb` and `sections_reused`.
 
+**Holding the frame rate** (`target_fps`: Off, 30 or 60, default 60). When frames come late
+while the tunnel is building, fewer pieces are built at once and finished ones are added less
+often; when frames are on time again it speeds back up. At least one builder always runs, so
+detail keeps coming, only later. The first load always runs at full speed.
+
+- It protects the frame rate, it does not cap it. For a steady 30, set `target_fps` to 30 and
+  `Engine.max_fps` to 30.
+- If your game misses the target even with nothing building, only frames worse than that count.
+- `max_jobs` is still the most built at once. The HUD shows the current number and the late
+  frames so far (`get_builder_limit()`, `get_late_frame_count()`).
+
+**Changing detail smoothly** (`swap_style`, default Off). How a piece gives way to one at another
+level of detail, over `swap_seconds` (0.5). Set it before the tunnel starts, or call `regenerate()`.
+
+- **Off**: in one step.
+- **Ease**: the old shape moves into the new one and the shading follows. Pieces take
+  about twice as long to build and hold about half as much data again.
+- **Fade**: the old piece dissolves into the new pixel by pixel. Both are drawn while it lasts, and
+  the rock shader can then discard pixels, which slows all drawing of the rock a little.
+
+It works on the terraced sections, not on the chunks round an entrance mouth. Painted ground
+(roads, biomes) is not eased, only shape and shading. Pieces that jump three or more levels at
+once ease the last two. Your own roof or floor shader can join in: see the top of
+`shaders/tunnel_swap.gdshaderinc`; other materials change in one step.
+
 **Performance against looks** (all on `TunnelSettings`, group "Sections"; every one is safe
 to change and call `regenerate()`):
 
@@ -136,7 +161,7 @@ in 3D:
   `lod_distance`, out to `view_distance`.
 - Only chunks the cave surface passes through, and not wholly inside a terraced stretch, are
   made (tested at the chunk's centre, cached).
-- Chunks are built on worker threads (`max_jobs`, 0 = CPU threads - 2, 1 to 6) and added a few a
+- Chunks are built on worker threads (`max_jobs`, 0 = CPU threads - 2, 1 to 6, shared with the sections) and added a few a
   frame (`chunks_per_frame`). Holes go first, then chunks that can replace the one on screen
   straight away, by distance with the view direction counted in. A coarse chunk refines one
   level at a time (its eight children), so detail follows a moving camera. Above
@@ -324,6 +349,8 @@ godot --headless --path . -s tools/check_scripts.gd     # every script compiles
 godot --headless --path . -s tools/bench_field.gd       # section build times (-- --size=0..3)
 godot --headless --path . -s tools/stream_test.gd -- --speed=60 --seconds=20   # first load, then a flight
 godot --headless --path . -s tools/cache_test.gd        # there and back, with the piece cache off and on
+godot --headless --fixed-fps 60 --path . -s tools/swap_test.gd   # changes of detail: Off against Ease and Fade
+godot --headless --path . -s tools/frame_rate_test.gd   # late frames with target_fps off and on
 godot --path . -s tools/screenshot.gd                   # test shots to user://shots (--noprops, --shaft, --only=name,...)
 godot --headless --path . -s tools/build_demo.gd        # rebuild the demo scenes
 ```

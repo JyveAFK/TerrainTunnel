@@ -98,6 +98,19 @@ func finish(settings: TunnelSettings) -> void:
 			channel[i] = channel[i] * (1.0 + (settings.pool_widening - 1.0) * w[TunnelSettings.POOLS])
 
 
+## A copy for one job to use alone (see TunnelSettings.thread_copy). The curve is shared.
+func thread_copy() -> TunnelEdge:
+	var copy: TunnelEdge = TunnelEdge.new()
+	for property: Dictionary in get_property_list():
+		if not (property.usage & PROPERTY_USAGE_SCRIPT_VARIABLE):
+			continue
+		var value: Variant = get(property.name)
+		if typeof(value) >= TYPE_PACKED_BYTE_ARRAY:
+			value = value.duplicate()
+		copy.set(property.name, value)
+	return copy
+
+
 # ------------------------------------------------------------------ biomes
 
 func _zone_at(at: float) -> int:

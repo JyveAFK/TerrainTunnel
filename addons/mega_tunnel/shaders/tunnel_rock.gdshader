@@ -20,6 +20,7 @@ render_mode cull_back, diffuse_burley, specular_schlick_ggx;
 // entrance mouth stay triplanar).
 
 #include "res://addons/mega_tunnel/shaders/tunnel_fields.gdshaderinc"
+#include "res://addons/mega_tunnel/shaders/tunnel_swap.gdshaderinc"
 
 uniform sampler2D detail_noise : repeat_enable, filter_linear_mipmap_anisotropic;
 uniform sampler2D detail_normal : hint_normal, repeat_enable, filter_linear_mipmap_anisotropic;
@@ -80,6 +81,9 @@ varying vec4 terrace;
 varying float across_m;
 
 void vertex() {
+#ifdef SWAP_EASE
+	swap_ease_vertex(VERTEX, NORMAL, CUSTOM2, CUSTOM3);
+#endif
 	world_pos = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz;
 	world_normal = normalize(MODEL_NORMAL_MATRIX * NORMAL);
 	terrace = CUSTOM0;
@@ -118,6 +122,11 @@ float tri_grey(vec3 p, vec3 w, float scale) {
 }
 
 void fragment() {
+#ifdef SWAP_FADE
+	if (!IN_SHADOW_PASS && swap_hides(FRAGCOORD.xy)) {
+		discard;
+	}
+#endif
 	vec3 n = normalize(world_normal);
 	vec3 w = pow(abs(n), vec3(4.0));
 	w /= (w.x + w.y + w.z);
