@@ -51,6 +51,8 @@ The owner's decisions (December 2026):
 | `addons/mega_tunnel/tunnel_profile.gd` | `TunnelProfile`: the terraced cross-section at one point of an edge (shelves, risers, ramps, roads, roof arch) and queries on it, and the UV unwrap's arc-length tables (`floor_arc`, `roof_arc`). |
 | `addons/mega_tunnel/tunnel_section_mesher.gd` | `TunnelSectionMesher`: one part of a section piece (strips per shelf/riser/channel/roof, shaft holes), ribs and end walls; UV unwrap, CUSTOM1 = across, normals from ghost rings one step past each end (no seams at joins). |
 | `addons/mega_tunnel/tunnel_sections.gd` | `TunnelSections`: section selection, LOD, threaded builds, collision; far blocks (`far_merge` coarsest pieces merged into one mesh per material); at most `sections_per_frame` meshes added a frame. |
+| `addons/mega_tunnel/tunnel_swap.gd` | `TunnelSwap`: easing or dissolving between detail levels (`swap_style`). |
+| `addons/mega_tunnel/tunnel_builders.gd`, `tunnel_pacer.gd` | `TunnelBuilders`: runs jobs on worker threads. `TunnelPacer`: how hard to build, from frame times (`target_fps`). |
 | `addons/mega_tunnel/tunnel_shaft.gd` | `TunnelShaft`: hand-placed skylight node. |
 | `addons/mega_tunnel/tunnel_field.gd` | `TunnelField`: the SDF, used only round an entrance mouth; one per job. |
 | `addons/mega_tunnel/tunnel_mesher.gd` | `TunnelMesher`: surface nets for one chunk. |
@@ -61,9 +63,9 @@ The owner's decisions (December 2026):
 | `addons/mega_tunnel/tunnel_opening.gd`, `tunnel_entrance.gd` | Entrance collar maths and the node. |
 | `addons/mega_tunnel/integrations/floating_island_entrance.gd` | `TunnelIslandEntrance` (duck-typed against FloatingIslands). |
 | `addons/mega_tunnel/placeholders/` | Copied placeholder models (Downhill Surf town, SolarPunkGlider farm) and new industrial/cave ones. |
-| `addons/mega_tunnel/shaders/` | `tunnel_rock` (strata + biome ground), `tunnel_fields.gdshaderinc` (farmland), `tunnel_props`, `water` (NoiseTerrain's), `tunnel_cutout.gdshaderinc`. |
+| `addons/mega_tunnel/shaders/` | `tunnel_rock` (strata + biome ground), `tunnel_fields.gdshaderinc` (farmland), `tunnel_swap.gdshaderinc` (changes of detail), `tunnel_props`, `water` (NoiseTerrain's), `tunnel_cutout.gdshaderinc`. |
 | `demo/` | Demo scenes (built by `tools/build_demo.gd`), fly camera, HUD, the entrance demo's cliff. |
-| `tools/` | `check_scripts`, `bench_field`, `stream_test`, `screenshot`, `build_demo`. |
+| `tools/` | `check_scripts`, `bench_field`, `stream_test`, `cache_test`, `swap_test`, `frame_rate_test`, `screenshot`, `build_demo`. |
 
 ## How it works
 
@@ -117,6 +119,30 @@ turns > 15°.
 it goes off screen it moves to `_cache` by (key, level); `_reuse_cached()` takes wanted ones back
 right after each selection. Any shaft change or `clear()` empties it.
 
+**Building jobs.** `TunnelBuilders` runs them as high-priority `WorkerThreadPool` tasks: Godot only
+runs low-priority ones on 30% of its threads (one on 4 cores, two on 8), so `max_jobs` above that
+did nothing. A builder goes straight on to the next job; one spare job per builder is handed over.
+Each job works on its own `thread_copy()` of the settings and the edge (about 0.25 ms), because
+threads calling into shared objects fight over their use counts. Sections and chunks share
+`max_jobs`; props have one builder more, two once the rock is done.
+
+**Holding the frame rate.** `TunnelPacer` is NoiseTerrain's: it gets the real length of each frame and
+keeps an `effort` from 0 to 1. A late frame (1.2x too long) while building cuts it to 60%; on-time
+frames grow it back, quickly up to just below what last failed and slowly past it. It sets the number of
+builders and how many frames apart finished pieces are added (`TunnelWorld.is_adding()`, 1 to 4). It
+starts once the first load has something everywhere (`TunnelSections.has_holes()`).
+
+**Changing detail (`swap_style`).** NoiseTerrain's idea, redone for the tunnel's pieces. A build that
+replaces something on screen waits in `next`; `_step_swaps()` puts it there when the change before it
+is over. EASE is done only by the finer piece: `CUSTOM2` and `CUSTOM3` hold each point's move
+and packed normal for the same piece 1 and 2 levels coarser (`_coarser_shape()`). Finer pieces show at
+once in the old shape and ease into their own; to go coarser, the piece on screen eases first and is
+then swapped. A far block waits for all its parts to ease. Every piece has rings at both its ends at every
+level, so joins need no extra care. Ceiling columns double exactly from level to level with EASE,
+or finer ones would cut the coarser one's corners. FADE leaves a copy that dissolves with the
+opposite dither. With Off, meshes and shader are exactly as before: the shader code is behind
+`#define SWAP_EASE` / `SWAP_FADE`, added by `_set_up_swaps()`.
+
 **Mesher.** Grid of (n + 3)^3 samples (one cell past the chunk on each side). Coarse pass on
 block corners (4 cells); a block whose corners are all one sign and far enough (more than half a
 block diagonal x 1.35) is filled without sampling. Surface nets; quads only from active cells.
@@ -161,11 +187,22 @@ rates:
 - Entrance on a real FloatingIsland (both addons in one scratch project, headless): the entrance
   places itself on the underside, the network moves into the belly, air inside the mouth.
 
+- Updates from NoiseTerrain (23 December, 4 cores, no GPU): pieces with `swap_style` Off identical to before
+  (150 builds compared by hash). First load 1.9 s, 4.4 s before (same machine, in turn).
+  `frame_rate_test.gd` at 60 m/s with 6 builders, late frames with `target_fps` off / 60: 13-16% / 10-11%;
+  at 250 m/s 39% / 22-24%. Most of the rest come from working out the wanted pieces on the
+  main thread (`_select()`, about 23 ms in an extra large tunnel, every `reselect_distance`).
+- `swap_test.gd`, rays that jumped over 30 cm in one frame, Off / Ease: small tunnel 46 / 3 (biggest 4.16 m /
+  1.60 m, on ramps far off), medium 82 / 0, extra large 39 / 0. No holes, nothing drawn twice. Ease and Fade
+  render without gaps part way through a change in Forward+ (lavapipe) and Compatibility.
+
 Not checked: real frame rates on a GPU; the Compatibility renderer; collision in use; the
 FloatingIslands cutout edit in that repo (not made: README explains the three lines).
 
 ## Known issues
 
+- With Ease, a ramp between terraces can still jump by a metre or so far off (its twisted face has no
+  points in the middle), and so can pieces that change by three or more levels at once.
 - An end-wall scene must cover the whole oval itself; with `end_wall_scene` set there is no
   generated wall behind it.
 

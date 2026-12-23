@@ -27,7 +27,10 @@ way they are, how the maths works, and what has been checked: [HANDOFF.md](HANDO
 | `tunnel_edge.gd` | The tunnel's data along its length, and lookups on it. | Made by network |
 | `tunnel_profile.gd` | One cross-section: river, shelves, risers, ramps, roads, roof, and the UV unwrap lengths. | Edge, settings; used by sections and props |
 | `tunnel_sections.gd` | Section streaming: detail levels, build queue, merged far blocks, the cache of pieces left behind. | Section mesher, `TunnelWorld` |
-| `tunnel_section_mesher.gd` | Builds one piece as a mesh, plus ribs, end walls and shaft holes. | Profile |
+| `tunnel_section_mesher.gd` | Builds one piece as a mesh, plus ribs, end walls and shaft holes; for easing, also its coarser shapes. | Profile |
+| `tunnel_swap.gd` | How a piece gives way to another level (`swap_style`): the clock, easing, dissolving copies. When it happens is in `tunnel_sections.gd`, "smooth swaps". | Sections, `tunnel_swap.gdshaderinc` |
+| `tunnel_builders.gd` | Runs building jobs on worker threads, each builder going straight on to the next job. | Used by sections, props and `TunnelWorld` |
+| `tunnel_pacer.gd` | Decides how hard to build from how long frames take (`target_fps`). From NoiseTerrain. | Used by `TunnelWorld._pace()` |
 | `tunnel_field.gd`, `tunnel_mesher.gd` | The distance field and its surface-nets mesh, round an entrance mouth only. | Edge, opening |
 | `tunnel_entrance.gd`, `tunnel_opening.gd` | The entrance node (with its gate scene) and the rock collar's maths. | World, network |
 | `tunnel_shaft.gd` | Skylight node: ceiling hole, host cutout, lined shaft. | World |
@@ -44,6 +47,7 @@ from SolarPunkGlider) and `industry_placeholders.gd` (made here, using the town 
 
 - `tunnel_rock`: walls and ceiling strata, and each biome's ground. The vertex data it reads is listed at
   the top of the shader and of `tunnel_section_mesher.gd`; change both together.
+- `tunnel_swap.gdshaderinc`: easing and dissolving between detail levels, included by `tunnel_rock` (or your own rock shader).
 - `tunnel_fields.gdshaderinc`: farm fields, included by `tunnel_rock`.
 - `tunnel_props` (vertex colours, lit windows) and `water` (from NoiseTerrain).
 - `tunnel_cutout.gdshaderinc`: goes in the *host's* shader to hide its surface over a mouth or shaft.
@@ -63,10 +67,12 @@ from SolarPunkGlider) and `industry_placeholders.gd` (made here, using the town 
 | `bench_field.gd` | Section build times (sections, despite its name) |
 | `stream_test.gd` | First load, then a flight: frame times and detail |
 | `cache_test.gd` | Goes away and comes back, with the piece cache off and on: what is rebuilt |
+| `swap_test.gd` | Jumps, holes and double drawing as pieces change detail, `swap_style` Off against Ease and Fade |
+| `frame_rate_test.gd` | `target_fps`: the pacer alone, then late frames with it off and on beside a pretend busy game |
 | `screenshot.gd` | Renders views to `user://shots` (needs a display) |
 | `build_demo.gd` | Rebuilds the demo scenes |
 
-They always exit with code 0, so read the printed result.
+Only `swap_test.gd` and `frame_rate_test.gd` fail with an exit code; for the rest, read the printed result.
 
 ## Using it in another project
 
@@ -87,6 +93,8 @@ the streaming approach from [NoisyTerrain](https://github.com/JyveAFK/NoisyTerra
 - **Seams, UVs, end walls, ribs:** `tunnel_section_mesher.gd`.
 - **Frame rate, pop-in, draw calls:** "Sections" group in `tunnel_settings.gd`, then `tunnel_sections.gd`;
   check with `stream_test.gd` and `bench_field.gd`.
+- **Popping when detail changes:** `tunnel_swap.gd` and "smooth swaps" in `tunnel_sections.gd`, then `swap_test.gd`.
+- **Late frames while building:** `tunnel_pacer.gd` and `_pace()` in `tunnel_world.gd`, then `frame_rate_test.gd`.
 - **Entrance mouth:** `tunnel_opening.gd`, `tunnel_field.gd`, and `_select()` / `_resolve()` in `tunnel_world.gd`.
 - **Rock or ground look:** `tunnel_rock.gdshader` and `_make_materials()` in `tunnel_world.gd`.
 - **What stands where:** `_residential()`, `_industrial()`, `_nature()` and `_farmland()` in
