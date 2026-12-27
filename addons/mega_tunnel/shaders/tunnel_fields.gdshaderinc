@@ -102,8 +102,10 @@ vec4 farm_field(vec2 p) {
 	return vec4(kind, e, float(ek), farm_h01(i, j * 2 + k, 11));
 }
 
+// How much of a pixel the strip along an edge covers, e metres from the edge. The strip runs on across the edge, as the
+// field on the other side paints its half: stopping at 0 leaves a pale line along the middle.
 float farm_strip(float e, float halfw, float pw) {
-	return clamp((min(e + pw * 0.5, halfw) - max(e - pw * 0.5, 0.0)) / pw, 0.0, 1.0);
+	return clamp((min(e + pw * 0.5, halfw) - max(e - pw * 0.5, -halfw)) / pw, 0.0, 1.0);
 }
 
 float farm_stripes(float x, float period) {
